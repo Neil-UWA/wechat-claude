@@ -19,6 +19,13 @@ import type {
 import { clearLoginVerified, markLoginVerified } from "./login-state.js";
 import { extractQuote } from "./quote.js";
 import { decryptCdnMedia, extractText, imageExtension } from "./utils.js";
+import { isRemoteUser } from "./remote-user.js";
+import { type RelayContent, relayFromDisk } from "./node-relay.js";
+import type { SendResult } from "./node-transport.js";
+
+// How a send to a remote user (a message forwarded from another node) gets
+// back to that node. Replaceable for tests.
+export type RemoteSender = (address: string, content: RelayContent) => Promise<SendResult>;
 
 export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 // The credential this client used is dead and was cleared: the user has to
@@ -118,6 +125,7 @@ function generateClientId(): string {
 
 export class ILinkClient {
   private session: Session | null = null;
+  remoteSender: RemoteSender = relayFromDisk;
 
   // Throws if the session could not be persisted. The whole point of a login
   // is the file it leaves behind — the daemon that starts afterwards has
@@ -477,6 +485,13 @@ export class ILinkClient {
     text: string,
     onChunk?: (chunk: SentChunk) => void
   ): Promise<SentChunk[]> {
+    // Someone who wrote to another node: the reply goes back through it, on
+    // its WeChat — this one has never heard of that user.
+    if (isRemoteUser(toUserId)) {
+      const result = await this.remoteSender(toUserId, { text });
+      for (const chunk of result.chunks) onChunk?.(chunk);
+      return result.chunks;
+    }
     this.adoptNewerLogin();
     if (!this.session) throw new Error("Not logged in");
 
@@ -627,6 +642,13 @@ export class ILinkClient {
     filePath: string,
     caption?: string
   ): Promise<string[]> {
+    if (isRemoteUser(toUserId)) {
+      const result = await this.remoteSender(toUserId, { imagePath: filePath, caption });
+      return [
+        ...result.chunks.flatMap((c) => (c.messageId ? [c.messageId] : [])),
+        ...result.imageIds,
+      ];
+    }
     this.adoptNewerLogin();
     if (!this.session) throw new Error("Not logged in");
 
@@ -723,6 +745,8 @@ export class ILinkClient {
   }
 
   async sendTyping(userId: string, typing: boolean): Promise<void> {
+    // The typing bubble belongs to the node the user wrote to.
+    if (isRemoteUser(userId)) return;
     if (!this.session) throw new Error("Not logged in");
 
     const ticket = await this.getTypingTicket(userId);

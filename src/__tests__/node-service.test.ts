@@ -1,0 +1,376 @@
+// Multi-node, end to end: real nodes (HTTP + UDP on loopback) in one process,
+// each with its own registry, its WeChat faked by recording what it sends.
+
+import { describe, it, expect, vi, afterEach, afterAll } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "wc-node-service-"));
+vi.mock("node:os", async () => {
+  const actual = await vi.importActual<typeof import("node:os")>("node:os");
+  return { ...actual, default: { ...actual.default, homedir: () => testHome }, homedir: () => testHome };
+});
+
+const { NodeService, parseNodeCommand, parseNodeAddress, isNodeCommand } = await import("../node-service.js");
+const { NodeRegistry } = await import("../node-registry.js");
+const { ILinkClient } = await import("../ilink.js");
+const { encodeRemoteUser, decodeRemoteUser } = await import("../remote-user.js");
+type PendingMessage = import("../types.js").PendingMessage;
+type Target = import("../node-discovery.js").Target;
+type NodeServiceT = InstanceType<typeof NodeService>;
+type NodeRegistryT = InstanceType<typeof NodeRegistry>;
+
+afterAll(() => fs.rmSync(testHome, { recursive: true, force: true }));
+
+const SECRET = "node-service-test-secret";
+const USER = "user-1@im.wechat";
+
+type TestNode = {
+  name: string;
+  dir: string;
+  service: NodeServiceT;
+  registry: NodeRegistryT;
+  routed: PendingMessage[];
+  sent: { userId: string; text: string }[];
+  images: { userId: string; bytes: Buffer }[];
+  targets: Target[];
+  onRoute: (msg: PendingMessage) => void | Promise<void>;
+};
+
+let nodes: TestNode[] = [];
+afterEach(async () => {
+  await Promise.all(nodes.map((n) => n.service.stop()));
+  nodes = [];
+});
+
+async function makeNode(
+  name: string,
+  opts: { discovery?: boolean; secret?: string; start?: boolean; port?: number } = {}
+): Promise<TestNode> {
+  const dir = fs.mkdtempSync(path.join(testHome, `${name}-`));
+  const registry = new NodeRegistry(path.join(dir, "nodes.json"));
+  const node: TestNode = {
+    name,
+    dir,
+    registry,
+    routed: [],
+    sent: [],
+    images: [],
+    targets: [],
+    onRoute: () => undefined,
+    service: undefined as unknown as NodeServiceT,
+  };
+  node.service = new NodeService({
+    config: {
+      enabled: true,
+      secret: opts.secret ?? SECRET,
+      name,
+      port: opts.port ?? 0,
+      discoveryPort: 0,
+      discovery: opts.discovery ?? false,
+    },
+    registry,
+    routeLocal: (msg) => {
+      node.routed.push(msg);
+      return node.onRoute(msg);
+    },
+    sendText: async (userId, text) => {
+      node.sent.push({ userId, text });
+      return [{ text, messageId: `${name}-msg-${node.sent.length}` }];
+    },
+    sendImage: async (userId, file) => {
+      node.images.push({ userId, bytes: fs.readFileSync(file) });
+      return [`${name}-img-${node.images.length}`];
+    },
+    mediaDir: path.join(dir, "media"),
+    lang: () => "en",
+    listenHost: "127.0.0.1",
+    discoveryTargets: () => node.targets,
+    heartbeatMs: 3_600_000,
+  });
+  nodes.push(node);
+  if (opts.start !== false) await node.service.start();
+  return node;
+}
+
+function msg(text: string, over: Partial<PendingMessage> = {}): PendingMessage {
+  return {
+    id: `m-${Math.random().toString(36).slice(2)}`,
+    fromUserId: USER,
+    text,
+    contextToken: "ctx",
+    timestamp: Date.now(),
+    rawItems: [],
+    ...over,
+  };
+}
+
+async function waitFor(cond: () => boolean, ms = 4000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const lastSent = (n: TestNode): string => n.sent[n.sent.length - 1]?.text ?? "";
+
+// Two nodes that know each other through a manual add, the user on `a`
+// controlling `b`.
+async function controlled(): Promise<{ a: TestNode; b: TestNode }> {
+  const a = await makeNode("alpha");
+  const b = await makeNode("beta");
+  await a.service.handleIncoming(msg(`/node add 127.0.0.1:${b.service.port}`));
+  await a.service.handleIncoming(msg("/node 1"));
+  expect(lastSent(a)).toContain("Now controlling node 1. beta");
+  return { a, b };
+}
+
+// ---------------------------------------------------------------------------
+
+describe("parsing", () => {
+  it("parses /node commands", () => {
+    expect(parseNodeCommand("/node")).toEqual({ kind: "list" });
+    expect(parseNodeCommand("/nodes")).toEqual({ kind: "list" });
+    expect(parseNodeCommand("/node ls")).toEqual({ kind: "list" });
+    expect(parseNodeCommand("/node help")).toEqual({ kind: "help" });
+    expect(parseNodeCommand("/node local")).toEqual({ kind: "local" });
+    expect(parseNodeCommand("/node 0")).toEqual({ kind: "local" });
+    expect(parseNodeCommand("/node 本机")).toEqual({ kind: "local" });
+    expect(parseNodeCommand("/node add 1.2.3.4:5")).toEqual({ kind: "add", addr: "1.2.3.4:5" });
+    expect(parseNodeCommand("/node add")).toEqual({ kind: "add", addr: undefined });
+    expect(parseNodeCommand("/node rm 2")).toEqual({ kind: "remove", selector: "2" });
+    expect(parseNodeCommand("/node 2")).toEqual({ kind: "use", selector: "2" });
+    expect(parseNodeCommand("/node office")).toEqual({ kind: "use", selector: "office" });
+  });
+
+  it("leaves other messages alone", () => {
+    expect(isNodeCommand("/nodejs is great")).toBe(false);
+    expect(isNodeCommand("/ls")).toBe(false);
+    expect(isNodeCommand("hello /node")).toBe(false);
+  });
+
+  it("parses node addresses", () => {
+    expect(parseNodeAddress("1.2.3.4", 47321)).toEqual({ host: "1.2.3.4", port: 47321 });
+    expect(parseNodeAddress("1.2.3.4:9000", 47321)).toEqual({ host: "1.2.3.4", port: 9000 });
+    expect(parseNodeAddress("host.example.com:1", 47321)).toEqual({ host: "host.example.com", port: 1 });
+    expect(parseNodeAddress("[::1]:9000", 47321)).toEqual({ host: "::1", port: 9000 });
+    expect(parseNodeAddress("fe80::1", 47321)).toEqual({ host: "fe80::1", port: 47321 });
+    expect(parseNodeAddress("http://1.2.3.4:9/", 47321)).toEqual({ host: "1.2.3.4", port: 9 });
+    expect(parseNodeAddress("1.2.3.4:99999", 47321)).toBeUndefined();
+    expect(parseNodeAddress("bad host", 47321)).toBeUndefined();
+    expect(parseNodeAddress("", 47321)).toBeUndefined();
+  });
+});
+
+describe("1. discovery on the same network", () => {
+  it("nodes on one LAN find and verify each other", async () => {
+    const a = await makeNode("alpha", { discovery: true });
+    const b = await makeNode("beta", { discovery: true });
+    a.targets = [{ host: "127.0.0.1", port: b.service.discoveryPort ?? 0 }];
+    b.targets = [{ host: "127.0.0.1", port: a.service.discoveryPort ?? 0 }];
+    a.service.announceNow();
+    b.service.announceNow();
+    await waitFor(() => a.registry.list().length === 1 && b.registry.list().length === 1);
+    expect(a.registry.list()[0]).toMatchObject({
+      id: b.service.id,
+      name: "beta",
+      host: "127.0.0.1",
+      port: b.service.port,
+      source: "lan",
+    });
+    expect(b.registry.get(a.service.id)?.name).toBe("alpha");
+
+    await a.service.handleIncoming(msg("/node"));
+    expect(lastSent(a)).toContain("1. beta");
+    expect(lastSent(a)).toContain("online");
+    expect(lastSent(a)).toContain("found on LAN");
+  });
+
+  it("does not take in a node with another secret", async () => {
+    const a = await makeNode("alpha", { discovery: true });
+    const c = await makeNode("stranger", { discovery: true, secret: "some-other-secret-value" });
+    a.targets = [{ host: "127.0.0.1", port: c.service.discoveryPort ?? 0 }];
+    c.targets = [{ host: "127.0.0.1", port: a.service.discoveryPort ?? 0 }];
+    a.service.announceNow();
+    c.service.announceNow();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(a.registry.list()).toEqual([]);
+    expect(c.registry.list()).toEqual([]);
+  });
+});
+
+describe("2. adding a node by address", () => {
+  it("/node add registers both sides", async () => {
+    const a = await makeNode("alpha");
+    const b = await makeNode("beta");
+    expect(await a.service.handleIncoming(msg(`/node add 127.0.0.1:${b.service.port}`))).toBe(true);
+    expect(lastSent(a)).toContain("Added node 1. beta");
+    expect(a.registry.list()[0]).toMatchObject({ id: b.service.id, source: "manual" });
+    expect(b.registry.list()[0]).toMatchObject({ id: a.service.id, source: "inbound", port: a.service.port });
+  });
+
+  it("reports an unreachable address", async () => {
+    const a = await makeNode("alpha");
+    const b = await makeNode("beta");
+    const port = b.service.port;
+    await b.service.stop();
+    await a.service.handleIncoming(msg(`/node add 127.0.0.1:${port}`));
+    expect(lastSent(a)).toContain("Couldn't add 127.0.0.1");
+    expect(a.registry.list()).toEqual([]);
+  });
+
+  it("reports a secret mismatch", async () => {
+    const a = await makeNode("alpha");
+    const c = await makeNode("stranger", { secret: "some-other-secret-value" });
+    await a.service.handleIncoming(msg(`/node add 127.0.0.1:${c.service.port}`));
+    expect(lastSent(a)).toContain("authentication failed");
+    expect(a.registry.list()).toEqual([]);
+  });
+
+  it("refuses its own address", async () => {
+    const a = await makeNode("alpha");
+    await a.service.handleIncoming(msg(`/node add 127.0.0.1:${a.service.port}`));
+    expect(lastSent(a)).toContain("this machine's own address");
+  });
+
+  it("shows usage for a bad address", async () => {
+    const a = await makeNode("alpha");
+    await a.service.handleIncoming(msg("/node add"));
+    expect(lastSent(a)).toContain("Usage: /node add");
+    await a.service.handleIncoming(msg("/node add not valid!"));
+    expect(lastSent(a)).toContain("Usage: /node add");
+  });
+
+  it("the heartbeat marks a node that went away as offline", async () => {
+    const { a, b } = await controlled();
+    await b.service.stop();
+    await a.service.checkPeers();
+    expect(a.registry.list()[0]?.lastError).toBeTruthy();
+  });
+});
+
+describe("3. controlling another node", () => {
+  it("lists nodes with the controlled one marked", async () => {
+    const { a } = await controlled();
+    await a.service.handleIncoming(msg("/node"));
+    const text = lastSent(a);
+    expect(text).toContain("0. alpha (this machine)");
+    expect(text).toContain("👉 1. beta");
+    expect(text).toContain("Controlling: 1. beta");
+  });
+
+  it("forwards every message and command to the controlled node, as a remote user", async () => {
+    const { a, b } = await controlled();
+    for (const text of ["/ls", "/run fix the bug", "hello there"]) {
+      expect(await a.service.handleIncoming(msg(text))).toBe(true);
+    }
+    await waitFor(() => b.routed.length === 3);
+    expect(b.routed.map((m) => m.text)).toEqual(["/ls", "/run fix the bug", "hello there"]);
+    for (const m of b.routed) {
+      expect(decodeRemoteUser(m.fromUserId)).toEqual({ nodeId: a.service.id, userId: USER });
+    }
+  });
+
+  it("brings the controlled node's answer back to WeChat on the origin node, tagged", async () => {
+    const { a, b } = await controlled();
+    // What b's daemon does: answer through ILinkClient, which relays sends to
+    // remote users back to their node.
+    const client = new ILinkClient();
+    client.remoteSender = (address, content) => b.service.relay(address, content);
+    b.onRoute = async (m) => {
+      await client.sendText(m.fromUserId, `done: ${m.text}`);
+    };
+    await a.service.handleIncoming(msg("/ls"));
+    await waitFor(() => a.sent.some((s) => s.text.includes("done: /ls")));
+    const reply = a.sent.find((s) => s.text.includes("done: /ls"));
+    expect(reply).toEqual({ userId: USER, text: "[beta] done: /ls" });
+    // Nothing went to b's own WeChat.
+    expect(b.sent).toEqual([]);
+  });
+
+  it("returns the origin's message ids, so a quote of the reply can be routed", async () => {
+    const { a, b } = await controlled();
+    const address = encodeRemoteUser(a.service.id, USER);
+    const result = await b.service.relay(address, { text: "report" });
+    expect(result.chunks).toEqual([{ text: "[beta] report", messageId: expect.stringMatching(/^alpha-msg-/) }]);
+  });
+
+  it("relays images both ways", async () => {
+    const { a, b } = await controlled();
+    const photo = path.join(a.dir, "photo.png");
+    fs.writeFileSync(photo, Buffer.from("PNGDATA"));
+    await a.service.handleIncoming(msg(`[image: ${photo}] what is this?`), [photo]);
+    await waitFor(() => b.routed.length === 1);
+    const routed = b.routed[0];
+    const local = /\[image: (.+?)\]/.exec(routed?.text ?? "")?.[1] ?? "";
+    expect(local).not.toBe(photo);
+    expect(local.startsWith(path.join(b.dir, "media"))).toBe(true);
+    expect(fs.readFileSync(local, "utf-8")).toBe("PNGDATA");
+
+    const chart = path.join(b.dir, "chart.png");
+    fs.writeFileSync(chart, Buffer.from("CHART"));
+    const ids = await b.service.relay(routed?.fromUserId ?? "", { imagePath: chart, caption: "the chart" });
+    expect(ids.imageIds).toEqual(["alpha-img-1"]);
+    expect(a.images[0]).toEqual({ userId: USER, bytes: Buffer.from("CHART") });
+    expect(lastSent(a)).toBe("[beta] the chart");
+  });
+
+  it("tells the user when the controlled node cannot be reached", async () => {
+    const { a, b } = await controlled();
+    await b.service.stop();
+    expect(await a.service.handleIncoming(msg("hello"))).toBe(true);
+    expect(lastSent(a)).toContain("Couldn't forward to node beta");
+    expect(a.registry.list()[0]?.lastError).toBeTruthy();
+  });
+
+  it("re-introduces itself when the controlled node has forgotten it", async () => {
+    const { a, b } = await controlled();
+    b.registry.remove(a.service.id);
+    await a.service.handleIncoming(msg("still there?"));
+    await waitFor(() => b.routed.length === 1);
+    expect(b.registry.get(a.service.id)).toBeDefined();
+  });
+
+  it("keeps /node commands on the origin node", async () => {
+    const { a, b } = await controlled();
+    await a.service.handleIncoming(msg("/node"));
+    await a.service.handleIncoming(msg("/node local"));
+    expect(lastSent(a)).toContain("Back on this machine, alpha");
+    expect(b.routed).toEqual([]);
+    // Back on local: plain messages are the daemon's again.
+    expect(await a.service.handleIncoming(msg("hi"))).toBe(false);
+  });
+
+  it("does not forward a message that was itself forwarded", async () => {
+    const { a } = await controlled();
+    const remote = msg("loop?", { fromUserId: encodeRemoteUser("fedcba9876543210", USER) });
+    expect(await a.service.handleIncoming(remote)).toBe(false);
+  });
+
+  it("falls back to this node when the controlled node was removed", async () => {
+    const { a } = await controlled();
+    await a.service.handleIncoming(msg("/node rm 1"));
+    expect(lastSent(a)).toContain("You were controlling it");
+    expect(await a.service.handleIncoming(msg("hi"))).toBe(false);
+  });
+
+  it("explains an unknown node and an already-local switch", async () => {
+    const a = await makeNode("alpha");
+    await a.service.handleIncoming(msg("/node 7"));
+    expect(lastSent(a)).toContain(`Can't find node "7"`);
+    await a.service.handleIncoming(msg("/node local"));
+    expect(lastSent(a)).toContain("Already on this machine");
+    await a.service.handleIncoming(msg("/node"));
+    expect(lastSent(a)).toContain("No other nodes yet");
+  });
+
+  it("controls each WeChat user separately", async () => {
+    const { a, b } = await controlled();
+    expect(await a.service.handleIncoming(msg("mine", { fromUserId: "other@im.wechat" }))).toBe(false);
+    await a.service.handleIncoming(msg("theirs"));
+    await waitFor(() => b.routed.length === 1);
+    expect(b.routed[0]?.text).toBe("theirs");
+  });
+});

@@ -87,6 +87,7 @@ Send these from WeChat to control routing:
 | `/stop <name>` | Kill a `/run` task session (names start with `wc-`) |
 | `/close <number\|name\|pid>` | Close a Claude session remotely — terminates its Claude process (and MCP server) and removes it from the list. Unsaved work in that session is lost. If a name matches several sessions it lists them instead of guessing; `/close <name> all` closes all matches, `/close idle` cleans up every unmonitored session idle for 2+ hours. Every close reply ends with a remaining-session summary |
 | `/usage` | Check whether Claude's usage limit is what's blocking replies. Runs one tiny headless probe (Haiku by default — see below) |
+| `/node [number\|local\|add\|rm]` | Multiple machines: list / control wechat-claude on your other machines (see [Multiple nodes](#multiple-nodes)) |
 | `/help` | Show command help |
 | *(no prefix)* | Send to the most recently active **monitoring** session (falls back to most recently active overall) |
 
@@ -158,6 +159,53 @@ is cancelled with an explanation instead of silently executing in another
 directory. Use `/run . <task>` to force the default directory when the task
 text happens to start with a path-like word.
 
+## Multiple nodes
+
+Each machine logs in to its own WeChat and runs its own daemon; they can be joined
+into one group, so the WeChat on any of them controls the others.
+
+**1. Enable** (on every machine, all with the same secret):
+
+```bash
+wechat-claude node init                  # first machine: make a secret and enable
+wechat-claude node secret <same secret>  # every other machine: join
+wechat-claude node name office-mac       # optional: the name shown in /node
+wechat-claude daemon restart
+```
+
+**2. Discovery**
+
+- **Same LAN**: automatic. Every node broadcasts a signed announcement on UDP
+  47322 every 30 seconds; a node that hears one calls the sender back on its TCP
+  port (47321 by default) and trusts it only once it gets an answer signed with
+  the secret, so forged or replayed announcements do nothing.
+- **Different networks**: send `/node add <IP or hostname>[:port]` in WeChat (or
+  run `wechat-claude node add <address>`). Both sides register each other. The
+  other node has to be able to call this one back: behind NAT, set
+  `wechat-claude node advertise <public address>` (and forward the port), or use
+  a VPN address such as Tailscale's.
+
+**3. Control**
+
+| Command | Description |
+|---------|-------------|
+| `/node` | List nodes: `0` is this machine, the others are numbered in the order they joined, with online state and how they were found (LAN / added by you / added us); 👉 marks the node you control |
+| `/node <number\|name>` | Control that node: **every message and command** you send afterwards (`/ls`, `/run`, `/use`, plain messages, images…) is forwarded there and handled as if it came from that node's own WeChat |
+| `/node local` | Back to this machine (or `/node 0`) |
+| `/node add <address>` | Add a node by address |
+| `/node rm <number\|name>` | Remove a node |
+| `/node help` | Multi-node help |
+
+When the controlled node is done, its replies (command output, Claude's
+answers, `/run` end notices…) come back through the node you wrote to, on **the
+WeChat you are using**, prefixed with `[node name]`. `/node` commands always run
+on the node you are talking to, so you can always switch back. Control is kept
+per WeChat user and survives daemon restarts.
+
+On the node a message was forwarded to, its sender is an address of the form
+`node~<origin node id>~<WeChat user id>`; a Claude session just replies to it,
+and `wechat_send_text` / `wechat_send_image` relay that back to the origin node.
+
 ## MCP Tools
 
 | Tool | Description |
@@ -209,6 +257,7 @@ with `SendMessage`, tells you on WeChat which session it went to and how to
 ├── session.json          # ilink bot token (persisted login)
 ├── config.json           # optional settings (e.g. repoDirs for /run)
 ├── bindings.json         # /use bindings (WeChat user -> session)
+├── nodes.json            # this node's id, the other nodes it knows, and the node each WeChat user controls
 ├── outbox.json           # recent replies per session (how a quoted reply finds its session; 24h; written via temp file + rename, so a reader never sees a partial file)
 ├── session-numbers.json  # stable session number registry
 ├── media/                # downloaded incoming images (7-day retention)
@@ -249,6 +298,10 @@ wechat-claude daemon install     # Install as a launchd service (macOS)
 wechat-claude daemon uninstall   # Remove the launchd service
 wechat-claude daemon status      # Check daemon / service state
 wechat-claude daemon log         # Tail the daemon log
+wechat-claude node               # Multiple nodes: this node's state and the nodes it knows
+wechat-claude node init          # Make a shared secret and enable multi-node (first machine)
+wechat-claude node secret <s>    # Join using another node's secret
+wechat-claude node add <address> # Add a node on another network (also name/port/discovery/advertise/rm/on/off)
 wechat-claude remove-hook        # remove the hooks setup added (rename, auto-attach; run before uninstalling)
 ```
 
@@ -437,6 +490,13 @@ wechat-claude executes code on your machine in response to chat messages. Read
     you are not there to review it. The trade-off: messages from any of your
     own Claude sessions on this machine are delivered without review. Remove
     the key if you don't want that.
+
+- Multiple nodes: anyone with the shared secret can send commands to all your
+  nodes (`/run -y` included) — keep it like a password. Every request and
+  answer between nodes is HMAC-signed with it, with a timestamp and a replay
+  nonce; the content itself is **not encrypted**, so across the internet use a
+  VPN (e.g. Tailscale) or another encrypted channel. Turn it off with
+  `wechat-claude node off` when you don't need it.
 
 ## Troubleshooting
 

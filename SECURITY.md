@@ -29,6 +29,18 @@ Key facts to understand:
 - **The bot token is stored at `~/.claude/wechat/session.json`** (mode 0600).
   The whole `~/.claude/wechat/` directory is created 0700. Anyone with read
   access to your home directory can impersonate your bot.
+- **Multiple nodes (off until you set a secret) open a network port.** With
+  `wechat-claude node init` / `node secret`, the daemon listens on TCP 47321
+  (node-to-node requests) and UDP 47322 (LAN announcements). A forwarded
+  message is handled exactly like one from the node's own WeChat — `/run -y`
+  included — so **the shared secret is as powerful as your WeChat account**:
+  anyone holding it can drive every node. Every request, answer and
+  announcement is HMAC-SHA256 signed with it, timestamped (±2 min) and carries
+  a nonce that is refused if reused; a node found on the LAN is trusted only
+  after it answers a signed challenge at that address. Traffic is **not
+  encrypted**: across untrusted networks, connect nodes over a VPN (e.g.
+  Tailscale) rather than exposing the port. `wechat-claude node off` turns it
+  off.
 - **Run only on machines you control.** Do not run the daemon on shared or
   multi-user hosts, and do not expose it to untrusted contacts.
 
@@ -36,6 +48,9 @@ Key facts to understand:
 
 - Keep the bot conversation private (a single-user chat).
 - Use `/run -y` only when you are actively watching the task.
+- If you use multiple nodes, keep the secret private, firewall port 47321 to
+  your own machines, and rotate it with `wechat-claude node init --force` (then
+  `node secret` on every other node) if it may have leaked.
 - Review `~/.claude/wechat/config.json` `repoDirs` — only list directories you
   are comfortable running tasks in.
 
