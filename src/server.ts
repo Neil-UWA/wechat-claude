@@ -438,7 +438,7 @@ server.tool(
   "wechat_send_text",
   "Send a text message to a WeChat user. A one-line trailer naming this session and its '/s <n>' reply command is appended automatically (config.json \"replyFooter\": false disables it) — do not add your own.",
   {
-    to_user_id: z.string().describe("User ID (e.g. 'xxx@im.wechat')"),
+    to_user_id: z.string().describe("User ID (e.g. 'xxx@im.wechat', or 'node~…~…' for a user on another node — the reply is relayed there)"),
     text: z.string().describe("Text message to send"),
   },
   async ({ to_user_id, text }) => {
@@ -477,7 +477,7 @@ server.tool(
   "wechat_send_image",
   "Send an image file to a WeChat user. The session trailer (see wechat_send_text) is appended to the caption, or sent as the caption when none is given.",
   {
-    to_user_id: z.string().describe("User ID (e.g. 'xxx@im.wechat')"),
+    to_user_id: z.string().describe("User ID (e.g. 'xxx@im.wechat', or 'node~…~…' for a user on another node — the reply is relayed there)"),
     file_path: z.string().describe("Absolute path to the image file"),
     caption: z.string().optional().describe("Optional text caption to send with the image"),
   },

@@ -180,6 +180,32 @@ type Msgs = {
   cfgNonString: string;
   cfgNotAbsolute: (d: string) => string;
   cfgBadJson: string;
+  // multi-node
+  nodeHelp: string;
+  nodeDisabled: (reason: "no-secret" | "short-secret" | "off" | "not-running") => string;
+  nodeListHeader: (count: number) => string;
+  nodeSelfEntry: (mark: string, name: string) => string;
+  nodePeerEntry: (mark: string, num: number, name: string, addr: string, status: string, source: string) => string;
+  nodeOnline: string;
+  nodeOffline: (ago: string) => string;
+  nodeSource: (source: "lan" | "manual" | "inbound") => string;
+  nodeNoPeers: string;
+  nodeListFooter: (current: string) => string;
+  nodeLocalName: (name: string) => string;
+  nodeControlling: (name: string, num: number, offlineWarn: string) => string;
+  nodeOfflineWarn: string;
+  nodeBackLocal: (name: string) => string;
+  nodeAlreadyLocal: (name: string) => string;
+  nodeNotFound: (sel: string) => string;
+  nodeAddUsage: string;
+  nodeAdded: (name: string, addr: string, num: number) => string;
+  nodeAddFailed: (addr: string, err: string) => string;
+  nodeAddSelf: string;
+  nodeRmUsage: string;
+  nodeRemoved: (name: string, wasControlling: boolean) => string;
+  nodeForwardFailed: (name: string, err: string) => string;
+  nodeControlGone: string;
+  nodeReplyTag: (name: string) => string;
   // expiry
   loginExpired: string;
 };
@@ -212,6 +238,10 @@ const zh: Msgs = {
     "",
     "🩺 状态",
     "/usage — 查 Claude 用量是否被限制（session 集体不回复时用）",
+    "",
+    "🖧 多节点",
+    "/node — 节点列表，/node 2 控制 2 号节点，/node local 回本机",
+    "/node add <IP> — 手动添加其他网络的节点，详见 /node help",
     "",
     "📌 备注",
     "· 编号固定不变，可用编号/名字/pid 选 session",
@@ -344,6 +374,49 @@ const zh: Msgs = {
   cfgNonString: "config.json 的 repoDirs 含非字符串项，已跳过",
   cfgNotAbsolute: (d) => `config.json 的 repoDirs 项 "${d}" 不是绝对路径，已跳过`,
   cfgBadJson: "config.json 不是合法 JSON，repoDirs 配置未生效",
+  nodeHelp: [
+    "🖧 多节点（每台机器一个微信，互相转发）",
+    "/node — 列出可控制的节点",
+    "/node 2 — 控制 2 号节点：之后所有消息和命令都转发给它处理，结果由本微信通知你",
+    "/node local — 回到本机",
+    "/node add 1.2.3.4[:47321] — 不在同一局域网时，按 IP 手动添加",
+    "/node rm 2 — 删除 2 号节点",
+    "同一局域网的节点会自动发现（各节点需配置相同的 secret：wechat-claude node secret）",
+  ].join("\n"),
+  nodeDisabled: (reason) =>
+    reason === "not-running"
+      ? "多节点服务没有启动（端口被占用？）。查看 wechat-claude daemon log。"
+      : reason === "off"
+        ? "本机已关闭多节点（config.json 里 node.enabled 为 false）。"
+        : [
+            reason === "short-secret" ? "多节点未启用：secret 太短（至少 16 个字符）。" : "多节点未启用：还没有配置共享 secret。",
+            "在第一台机器上运行 wechat-claude node init 生成 secret，",
+            "在其他机器上运行 wechat-claude node secret <同一个secret>，然后重启 daemon。",
+          ].join("\n"),
+  nodeListHeader: (count) => `🖧 节点（${count}）`,
+  nodeSelfEntry: (mark, name) => `${mark} 0. ${name}（本机）`,
+  nodePeerEntry: (mark, num, name, addr, status, source) => `${mark} ${num}. ${name} · ${addr}\n     ${status} · ${source}`,
+  nodeOnline: "🟢 在线",
+  nodeOffline: (ago) => `🔴 离线（最后在线 ${ago}）`,
+  nodeSource: (source) => (source === "lan" ? "局域网发现" : source === "manual" ? "手动添加" : "对方添加"),
+  nodeNoPeers: "还没有发现其他节点。同一局域网的节点会自动出现；不同网络用 /node add <IP> 添加。",
+  nodeListFooter: (current) => `👉 当前控制：${current}\n/node <编号> 切换 · /node local 回本机 · /node add <IP> 添加 · /node help`,
+  nodeLocalName: (name) => `${name}（本机）`,
+  nodeControlling: (name, num, offlineWarn) =>
+    `👉 已切换到节点 ${num}. ${name}。之后你发的消息和命令都会转发给它处理，结果会通过这里通知你。${offlineWarn}\n/node local 回到本机。`,
+  nodeOfflineWarn: "\n⚠️ 该节点目前离线，消息可能无法送达。",
+  nodeBackLocal: (name) => `👉 已回到本机 ${name}。`,
+  nodeAlreadyLocal: (name) => `当前就是本机 ${name}。`,
+  nodeNotFound: (sel) => `找不到节点 "${sel}"。发送 /node 查看列表。`,
+  nodeAddUsage: "用法: /node add <IP或主机名>[:端口]\n例: /node add 203.0.113.7:47321",
+  nodeAdded: (name, addr, num) => `✅ 已添加节点 ${num}. ${name}（${addr}）。发送 /node ${num} 控制它。`,
+  nodeAddFailed: (addr, err) => `❌ 无法添加 ${addr}：${err}\n请确认对方 daemon 在运行、端口可达、两边 secret 相同。`,
+  nodeAddSelf: "这是本机自己的地址。",
+  nodeRmUsage: "用法: /node rm <编号|名字>",
+  nodeRemoved: (name, wasControlling) => `已删除节点 ${name}。${wasControlling ? "你之前在控制它，现已回到本机。" : ""}`,
+  nodeForwardFailed: (name, err) => `⚠️ 无法转发到节点 ${name}：${err}\n消息没有送达。/node 查看状态，/node local 回到本机。`,
+  nodeControlGone: "你控制的节点已被删除，已回到本机，本条消息由本机处理。",
+  nodeReplyTag: (name) => `【${name}】`,
   loginExpired: "WeChat 登录已过期，请在 Claude Code 中重新扫码登录",
 };
 
@@ -375,6 +448,10 @@ const en: Msgs = {
     "",
     "🩺 Status",
     "/usage — check whether Claude's usage limit is blocking replies",
+    "",
+    "🖧 Nodes",
+    "/node — list nodes, /node 2 control node #2, /node local come back",
+    "/node add <IP> — add a node on another network; see /node help",
     "",
     "📌 Notes",
     "· Numbers are stable; select by number / name / pid",
@@ -501,6 +578,49 @@ const en: Msgs = {
   cfgNonString: "config.json repoDirs has a non-string entry; skipped",
   cfgNotAbsolute: (d) => `config.json repoDirs entry "${d}" isn't an absolute path; skipped`,
   cfgBadJson: "config.json isn't valid JSON; repoDirs config was ignored",
+  nodeHelp: [
+    "🖧 Multiple nodes (one WeChat per machine, forwarding between them)",
+    "/node — list the nodes you can control",
+    "/node 2 — control node #2: every message and command is forwarded there, and its results come back here",
+    "/node local — back to this machine",
+    "/node add 1.2.3.4[:47321] — add a node on another network by IP",
+    "/node rm 2 — remove node #2",
+    "Nodes on the same LAN find each other (all nodes need the same secret: wechat-claude node secret)",
+  ].join("\n"),
+  nodeDisabled: (reason) =>
+    reason === "not-running"
+      ? "The multi-node service isn't running (port in use?). See wechat-claude daemon log."
+      : reason === "off"
+        ? "Multi-node is turned off on this machine (node.enabled is false in config.json)."
+        : [
+            reason === "short-secret" ? "Multi-node is off: the secret is too short (16+ characters)." : "Multi-node is off: no shared secret is configured.",
+            "Run wechat-claude node init on the first machine to make one,",
+            "then wechat-claude node secret <the same secret> on the others, and restart the daemon.",
+          ].join("\n"),
+  nodeListHeader: (count) => `🖧 Nodes (${count})`,
+  nodeSelfEntry: (mark, name) => `${mark} 0. ${name} (this machine)`,
+  nodePeerEntry: (mark, num, name, addr, status, source) => `${mark} ${num}. ${name} · ${addr}\n     ${status} · ${source}`,
+  nodeOnline: "🟢 online",
+  nodeOffline: (ago) => `🔴 offline (last seen ${ago})`,
+  nodeSource: (source) => (source === "lan" ? "found on LAN" : source === "manual" ? "added by you" : "added us"),
+  nodeNoPeers: "No other nodes yet. Nodes on the same LAN show up by themselves; add one elsewhere with /node add <IP>.",
+  nodeListFooter: (current) => `👉 Controlling: ${current}\n/node <n> switch · /node local back here · /node add <IP> add · /node help`,
+  nodeLocalName: (name) => `${name} (this machine)`,
+  nodeControlling: (name, num, offlineWarn) =>
+    `👉 Now controlling node ${num}. ${name}. Your messages and commands are forwarded there, and its results come back here.${offlineWarn}\n/node local to come back.`,
+  nodeOfflineWarn: "\n⚠️ That node is offline right now; messages may not get through.",
+  nodeBackLocal: (name) => `👉 Back on this machine, ${name}.`,
+  nodeAlreadyLocal: (name) => `Already on this machine, ${name}.`,
+  nodeNotFound: (sel) => `Can't find node "${sel}". Send /node for the list.`,
+  nodeAddUsage: "Usage: /node add <IP or hostname>[:port]\ne.g. /node add 203.0.113.7:47321",
+  nodeAdded: (name, addr, num) => `✅ Added node ${num}. ${name} (${addr}). Send /node ${num} to control it.`,
+  nodeAddFailed: (addr, err) => `❌ Couldn't add ${addr}: ${err}\nCheck its daemon is running, the port is reachable, and both sides share the secret.`,
+  nodeAddSelf: "That's this machine's own address.",
+  nodeRmUsage: "Usage: /node rm <number|name>",
+  nodeRemoved: (name, wasControlling) => `Removed node ${name}.${wasControlling ? " You were controlling it; you're back on this machine." : ""}`,
+  nodeForwardFailed: (name, err) => `⚠️ Couldn't forward to node ${name}: ${err}\nThe message was not delivered. /node for status, /node local to come back.`,
+  nodeControlGone: "The node you were controlling was removed; you're back on this machine, which handles this message.",
+  nodeReplyTag: (name) => `[${name}]`,
   loginExpired: "WeChat login expired — re-scan the QR code in Claude Code",
 };
 

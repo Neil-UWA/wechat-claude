@@ -6,6 +6,7 @@
 //   wechat-claude login            (re)authenticate by scanning a QR code
 //   wechat-claude status           show daemon / login state
 //   wechat-claude daemon [cmd]     run or manage the background daemon
+//   wechat-claude node [cmd]       set this machine up as one of several nodes
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -34,6 +35,7 @@ import {
   renameHookCommand,
 } from "./claude-settings.js";
 import * as launchd from "./launchd.js";
+import { runNodeCli } from "./node-cli.js";
 
 const SERVER_JS = fileURLToPath(new URL("./server.js", import.meta.url));
 const RENAME_HOOK_JS = fileURLToPath(new URL("./rename-hook.js", import.meta.url));
@@ -385,6 +387,7 @@ function usage(): void {
   out("  wechat-claude daemon uninstall   remove the launchd service");
   out("  wechat-claude daemon status      check daemon / service state");
   out("  wechat-claude daemon log         tail the daemon log");
+  out("  wechat-claude node             multiple machines: list nodes (see `wechat-claude node help`)");
   out("  wechat-claude remove-hook        remove the hooks setup added to ~/.claude/settings.json (before uninstalling)\n");
   out("After setup: start the daemon, then type /wechat in a Claude Code session.");
 }
@@ -436,6 +439,10 @@ async function main(): Promise<void> {
       break;
     case "daemon":
       process.exitCode = await daemon(process.argv[3]);
+      break;
+    case "node":
+    case "nodes":
+      process.exitCode = await runNodeCli(process.argv.slice(3), { out });
       break;
     default:
       usage();
