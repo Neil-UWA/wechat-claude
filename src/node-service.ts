@@ -293,7 +293,16 @@ export class NodeService {
 
   private async onCandidate(c: Candidate): Promise<void> {
     const existing = this.registry.get(c.id);
-    if (existing && existing.host === c.host && existing.port === c.port && isOnline(existing)) {
+    // Nothing new, unless it only knows us so far: one that introduced
+    // itself (inbound) and is now heard on the LAN is checked, and so shown,
+    // as found on the LAN.
+    if (
+      existing &&
+      existing.source !== "inbound" &&
+      existing.host === c.host &&
+      existing.port === c.port &&
+      isOnline(existing)
+    ) {
       return;
     }
     // One verification per node at a time: announcements arrive on every

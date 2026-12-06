@@ -172,7 +172,10 @@ describe("1. discovery on the same network", () => {
     b.targets = [{ host: "127.0.0.1", port: a.service.discoveryPort ?? 0 }];
     a.service.announceNow();
     b.service.announceNow();
-    await waitFor(() => a.registry.list().length === 1 && b.registry.list().length === 1);
+    // Whichever verifies first introduces itself to the other (inbound); each
+    // still checks what it heard on the LAN, and ends up with a LAN peer.
+    const lan = (n: TestNode): boolean => n.registry.list().length === 1 && n.registry.list()[0]?.source === "lan";
+    await waitFor(() => lan(a) && lan(b));
     expect(a.registry.list()[0]).toMatchObject({
       id: b.service.id,
       name: "beta",
@@ -186,6 +189,16 @@ describe("1. discovery on the same network", () => {
     expect(lastSent(a)).toContain("1. beta");
     expect(lastSent(a)).toContain("online");
     expect(lastSent(a)).toContain("found on LAN");
+  });
+
+  it("a node that introduced itself is shown as found on the LAN once heard there", async () => {
+    const a = await makeNode("alpha", { discovery: true });
+    const b = await makeNode("beta", { discovery: true });
+    await b.service.addPeer(`127.0.0.1:${a.service.port}`);
+    expect(a.registry.get(b.service.id)?.source).toBe("inbound");
+    b.targets = [{ host: "127.0.0.1", port: a.service.discoveryPort ?? 0 }];
+    b.service.announceNow();
+    await waitFor(() => a.registry.get(b.service.id)?.source === "lan");
   });
 
   it("does not take in a node with another secret", async () => {
