@@ -155,6 +155,9 @@ wechat-claude daemon restart
   `wechat-claude node add <地址>`）。双方会互相登记。对方需要能连回本机：如果本机在
   NAT 后面，用 `wechat-claude node advertise <公网地址>` 告诉对方回连地址（并做好端口映射），
   或者走 Tailscale 之类的 VPN 地址。
+- **只监听某个地址**：TCP 端口默认监听所有网卡（局域网发现和按 IP 添加都需要别的机器能连进来）。
+  如果节点之间只走 VPN，用 `wechat-claude node bind <本机 VPN 地址>`（如 Tailscale 的 100.x 地址）
+  只在该地址上监听，`node bind all` 恢复默认。
 
 **3. 控制**
 
@@ -263,7 +266,7 @@ wechat-claude daemon log         # 跟踪 daemon 日志
 wechat-claude node               # 多节点：本节点状态和已知节点
 wechat-claude node init          # 生成共享 secret 并开启多节点（第一台机器）
 wechat-claude node secret <s>    # 用其他节点的 secret 加入
-wechat-claude node add <地址>     # 手动添加其他网络的节点（还有 name/port/discovery/advertise/rm/on/off）
+wechat-claude node add <地址>     # 手动添加其他网络的节点（还有 name/port/discovery/advertise/bind/rm/on/off）
 wechat-claude remove-hook        # 移除 setup 加的 hook（改名、自动挂上；卸载前跑）
 ```
 
@@ -409,8 +412,9 @@ wechat-claude 会响应聊天消息、在你的机器上执行代码。完整威
     自己的任何 Claude session 发来的消息都会直接送达，不再审核。不想要就删掉这一项。
 
 - 多节点：拿到共享 secret 的人可以向你的所有节点发命令（包括 `/run -y`），请像对待密码一样保管。
-  节点之间的每个请求和应答都用它做 HMAC 签名，带时间戳和防重放随机数；内容本身**不加密**，
-  跨公网时请走 VPN（如 Tailscale）或其他加密通道。不需要时用 `wechat-claude node off` 关闭。
+  节点之间的每个请求和应答都用它做 HMAC 签名，带时间戳、防重放随机数和目标节点 id（发给 A 的请求
+  转发不到 B）；内容本身**不加密**，跨公网时请走 VPN（如 Tailscale）或其他加密通道，并可用
+  `wechat-claude node bind <VPN 地址>` 让节点只在 VPN 网卡上监听。一次转发的附件合计不超过 40 MB。不需要时用 `wechat-claude node off` 关闭。
 
 ## 故障排查
 

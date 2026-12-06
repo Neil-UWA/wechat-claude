@@ -4,6 +4,8 @@ import {
   type NodeHandlers,
   type NodeServer,
   type SendPayload,
+  MAX_BODY_BYTES,
+  MAX_FILE_BYTES,
   NodeCallError,
   callNode,
   normalizeAddress,
@@ -21,9 +23,10 @@ afterEach(async () => {
   servers = [];
 });
 
-async function serve(handlers: Partial<NodeHandlers>, secret = SECRET): Promise<NodeServer> {
+async function serve(handlers: Partial<NodeHandlers>, secret = SECRET, selfId = PEER): Promise<NodeServer> {
   const server = await startNodeServer({
     secret,
+    selfId,
     port: 0,
     host: "127.0.0.1",
     handlers: {
@@ -37,7 +40,7 @@ async function serve(handlers: Partial<NodeHandlers>, secret = SECRET): Promise<
 }
 
 const call = <T>(server: NodeServer, path: "/v1/hello" | "/v1/message" | "/v1/send", body: unknown, secret = SECRET) =>
-  callNode<T>({ secret, selfId: SELF, host: "127.0.0.1", port: server.port, path, body });
+  callNode<T>({ secret, selfId: SELF, to: PEER, host: "127.0.0.1", port: server.port, path, body });
 
 describe("node transport", () => {
   it("exchanges hellos and reports the caller's address", async () => {
@@ -117,6 +120,54 @@ describe("node transport", () => {
     const headers = signRequest(SECRET, { method: "POST", path: "/v1/hello", nodeId: SELF, body });
     expect((await fetch(url, { method: "POST", body, headers })).status).toBe(200);
     expect((await fetch(url, { method: "POST", body, headers })).status).toBe(401);
+  });
+
+  it("accepts a first hello that names no node, and only a hello", async () => {
+    const server = await serve({});
+    const at = { secret: SECRET, selfId: SELF, host: "127.0.0.1", port: server.port };
+    await expect(
+      callNode({ ...at, path: "/v1/hello", body: { id: SELF, name: "me", port: 1 } })
+    ).resolves.toMatchObject({ id: PEER });
+    await expect(
+      callNode({ ...at, path: "/v1/send", body: { toUserId: "u", from: { nodeId: SELF, nodeName: "me" }, text: "hi" } })
+    ).rejects.toMatchObject({ kind: "remote", message: "request names no node" });
+  });
+
+  it("refuses a request for another node, so a captured one cannot be replayed elsewhere", async () => {
+    const sent: unknown[] = [];
+    const meant = await serve({ send: async (p) => (sent.push(p), { chunks: [], imageIds: [] }) });
+    const other = await serve(
+      { send: async (p) => (sent.push(p), { chunks: [], imageIds: [] }) },
+      SECRET,
+      "3333333333333333"
+    );
+    const body = JSON.stringify({ toUserId: "u", from: { nodeId: SELF, nodeName: "me" }, text: "rm -rf" });
+    const headers = signRequest(SECRET, { method: "POST", path: "/v1/send", nodeId: SELF, to: PEER, body });
+    // Replayed to a node whose nonce cache never saw it: refused by address.
+    const replayed = await fetch(`http://127.0.0.1:${other.port}/v1/send`, { method: "POST", body, headers });
+    expect(replayed.status).toBe(403);
+    // Rewriting the recipient breaks the signature.
+    const retargeted = await fetch(`http://127.0.0.1:${other.port}/v1/send`, {
+      method: "POST",
+      body,
+      headers: { ...headers, "x-wc-to": "3333333333333333" },
+    });
+    expect(retargeted.status).toBe(401);
+    expect(sent).toEqual([]);
+    // The node it was meant for takes it.
+    const delivered = await fetch(`http://127.0.0.1:${meant.port}/v1/send`, { method: "POST", body, headers });
+    expect(delivered.status).toBe(200);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("takes a request near the body limit", async () => {
+    let got = 0;
+    const server = await serve({ send: async (p) => ((got = p.image?.data.length ?? 0), { chunks: [], imageIds: [] }) });
+    // The largest file allowed, base64-encoded as a relay sends it.
+    const data = Buffer.alloc(MAX_FILE_BYTES).toString("base64");
+    await call(server, "/v1/send", { toUserId: "u", from: { nodeId: SELF, nodeName: "me" }, image: { name: "x.png", data } });
+    expect(got).toBe(data.length);
+    expect(data.length).toBeLessThan(MAX_BODY_BYTES);
   });
 
   it("reports an unreachable node", async () => {

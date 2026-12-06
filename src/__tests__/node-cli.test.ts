@@ -65,6 +65,11 @@ describe("wechat-claude node", () => {
     });
     expect(await e.run("advertise", "none")).toBe(0);
     expect(readNodeConfig(e.configFile).advertiseHost).toBeUndefined();
+    expect(await e.run("bind", "100.64.0.5")).toBe(0);
+    expect(readNodeConfig(e.configFile).bindHost).toBe("100.64.0.5");
+    expect(await e.run("bind", "all")).toBe(0);
+    expect(readNodeConfig(e.configFile).bindHost).toBeUndefined();
+    expect(await e.run("bind")).toBe(1);
   });
 
   it("off and on toggle the node", async () => {

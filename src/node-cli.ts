@@ -6,6 +6,7 @@
 //   node port <port>       TCP port for node-to-node requests
 //   node discovery on|off  LAN discovery
 //   node advertise <host>  the address other nodes should call this one on
+//   node bind <host>|all   listen on one local address only
 //   node add <host[:port]> add a node on another network
 //   node rm <n|name>       forget a node
 //   node list              this node and the nodes it knows
@@ -34,6 +35,7 @@ export function nodeCliUsage(): string {
     "  port <port>           TCP port for node-to-node requests (default 47321)",
     "  discovery on|off      find nodes on the same LAN (default on)",
     "  advertise <host>      address other nodes should use to reach this one",
+    "  bind <host>|all       listen only on this local address (default all)",
     "  add <host[:port]>     add a node on another network",
     "  rm <number|name>      forget a node",
     "  list                  show this node and the nodes it knows",
@@ -128,6 +130,16 @@ export async function runNodeCli(args: string[], env: NodeCliEnv): Promise<numbe
       out(RESTART);
       return 0;
     }
+    case "bind": {
+      if (!arg) {
+        out("Usage: wechat-claude node bind <local address>   (or `all` for every interface)");
+        return 1;
+      }
+      if (!save({ bindHost: arg === "all" ? undefined : arg })) return 1;
+      out(arg === "all" ? "Listening on every interface." : `Listening on ${arg} only.`);
+      out(RESTART);
+      return 0;
+    }
     case "on":
     case "off": {
       if (!save({ enabled: sub === "on" })) return 1;
@@ -188,6 +200,7 @@ export async function runNodeCli(args: string[], env: NodeCliEnv): Promise<numbe
       out(
         `Multi-node: ${config.enabled ? "enabled" : `disabled (${config.disabledReason ?? "off"})`}` +
           ` · port ${config.port} · LAN discovery ${config.discovery ? `on (UDP ${config.discoveryPort})` : "off"}` +
+          (config.bindHost ? ` · bound to ${config.bindHost}` : "") +
           (config.advertiseHost ? ` · advertised as ${config.advertiseHost}` : "")
       );
       const peers = registry.list();

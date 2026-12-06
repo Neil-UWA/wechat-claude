@@ -33,7 +33,7 @@ type TestNode = {
   registry: NodeRegistryT;
   routed: PendingMessage[];
   sent: { userId: string; text: string }[];
-  images: { userId: string; bytes: Buffer }[];
+  images: { userId: string; bytes: Buffer; file: string }[];
   targets: Target[];
   onRoute: (msg: PendingMessage) => void | Promise<void>;
 };
@@ -80,7 +80,7 @@ async function makeNode(
       return [{ text, messageId: `${name}-msg-${node.sent.length}` }];
     },
     sendImage: async (userId, file) => {
-      node.images.push({ userId, bytes: fs.readFileSync(file) });
+      node.images.push({ userId, bytes: fs.readFileSync(file), file });
       return [`${name}-img-${node.images.length}`];
     },
     mediaDir: path.join(dir, "media"),
@@ -313,8 +313,45 @@ describe("3. controlling another node", () => {
     fs.writeFileSync(chart, Buffer.from("CHART"));
     const ids = await b.service.relay(routed?.fromUserId ?? "", { imagePath: chart, caption: "the chart" });
     expect(ids.imageIds).toEqual(["alpha-img-1"]);
-    expect(a.images[0]).toEqual({ userId: USER, bytes: Buffer.from("CHART") });
+    expect(a.images[0]).toMatchObject({ userId: USER, bytes: Buffer.from("CHART") });
     expect(lastSent(a)).toBe("[beta] the chart");
+  });
+
+  it("forwards large attachments, up to one request's budget", async () => {
+    const { a, b } = await controlled();
+    const MiB = 1024 * 1024;
+    // 25 MiB is ~33 MiB in base64: over the old 25 MiB request limit.
+    const big = path.join(a.dir, "big.png");
+    const extra = path.join(a.dir, "extra.png");
+    fs.writeFileSync(big, Buffer.alloc(25 * MiB, 1));
+    fs.writeFileSync(extra, Buffer.alloc(20 * MiB, 2)); // 45 MiB together: over the budget
+    await a.service.handleIncoming(msg(`[image: ${big}] [image: ${extra}] compare`), [big, extra]);
+    await waitFor(() => b.routed.length === 1, 20_000);
+    const [first, second] = [...(b.routed[0]?.text ?? "").matchAll(/\[image: (.+?)\]/g)].map((m) => m[1] ?? "");
+    expect(first?.startsWith(path.join(b.dir, "media"))).toBe(true);
+    expect(fs.statSync(first ?? "").size).toBe(25 * MiB);
+    // The one that did not fit stays behind, still named by its origin path.
+    expect(second).toBe(extra);
+  }, 30_000);
+
+  it("keeps simultaneous image replies apart", async () => {
+    const { a, b } = await controlled();
+    await a.service.handleIncoming(msg("draw two"));
+    await waitFor(() => b.routed.length === 1);
+    const to = b.routed[0]?.fromUserId ?? "";
+    const one = path.join(b.dir, "one.png");
+    const two = path.join(b.dir, "two.png");
+    fs.writeFileSync(one, "ONE");
+    fs.writeFileSync(two, "TWO");
+    // The same millisecond for both: a time-based temp name would collide.
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await Promise.all([b.service.relay(to, { imagePath: one }), b.service.relay(to, { imagePath: two })]);
+    } finally {
+      now.mockRestore();
+    }
+    expect(a.images.map((i) => i.bytes.toString()).sort()).toEqual(["ONE", "TWO"]);
+    expect(new Set(a.images.map((i) => i.file)).size).toBe(2);
   });
 
   it("tells the user when the controlled node cannot be reached", async () => {

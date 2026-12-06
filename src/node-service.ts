@@ -14,6 +14,7 @@
 // The daemon owns one NodeService. Everything it needs from the daemon comes
 // in through NodeServiceDeps, so tests can run several nodes in one process.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { PendingMessage, SentChunk } from "./types.js";
@@ -27,6 +28,7 @@ import {
   type NodeServer,
   type SendPayload,
   type SendResult,
+  MAX_FILE_BYTES,
   NodeCallError,
   callNode,
   startNodeServer,
@@ -36,7 +38,6 @@ import { encodeRemoteUser, isRemoteUser } from "./remote-user.js";
 import { type RelayContent, relaySend } from "./node-relay.js";
 
 export const HEARTBEAT_MS = 30_000;
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 export type NodeServiceDeps = {
   config: NodeConfig;
@@ -51,7 +52,8 @@ export type NodeServiceDeps = {
   log?(s: string): void;
   lang?(): Lang;
   version?: string;
-  // Tests: listen on loopback, and announce to chosen ports.
+  // Tests: listen on loopback (else config.bindHost), and announce to chosen
+  // ports.
   listenHost?: string;
   discoveryTargets?(): Target[];
   heartbeatMs?: number;
@@ -180,8 +182,9 @@ export class NodeService {
     const { config } = this.deps;
     this.server = await startNodeServer({
       secret: config.secret,
+      selfId: this.id,
       port: config.port,
-      host: this.deps.listenHost,
+      host: this.deps.listenHost ?? config.bindHost,
       log: (s) => this.log(s),
       handlers: {
         hello: (info, remoteAddress) => this.onHello(info, remoteAddress),
@@ -232,7 +235,8 @@ export class NodeService {
   // -- peers ----------------------------------------------------------------
 
   private call<T>(
-    peer: { host: string; port: number },
+    // id: who we expect to answer; unknown only for a first hello.
+    peer: { host: string; port: number; id?: string },
     p: "/v1/hello" | "/v1/message" | "/v1/send",
     body: unknown,
     timeoutMs?: number
@@ -240,6 +244,7 @@ export class NodeService {
     return callNode<T>({
       secret: this.deps.config.secret,
       selfId: this.id,
+      to: peer.id,
       host: peer.host,
       port: peer.port,
       path: p,
@@ -256,7 +261,7 @@ export class NodeService {
     source: PeerSource,
     expectedId?: string
   ): Promise<Peer> {
-    const info = await this.call<NodeInfo>({ host, port }, "/v1/hello", this.info(), 5_000);
+    const info = await this.call<NodeInfo>({ host, port, id: expectedId }, "/v1/hello", this.info(), 5_000);
     if (typeof info.id !== "string" || typeof info.name !== "string") {
       throw new NodeCallError("invalid hello answer", "protocol");
     }
@@ -375,11 +380,18 @@ export class NodeService {
   }
 
   async forward(peer: Peer, msg: PendingMessage, files: string[] = []): Promise<void> {
+    // Files share one request, so they share its budget; one that does not
+    // fit stays behind (its path in the text points nowhere on the peer).
     const attachments: Attachment[] = [];
+    let budget = MAX_FILE_BYTES;
     for (const file of files) {
       try {
-        const stat = fs.statSync(file);
-        if (stat.size > MAX_ATTACHMENT_BYTES) continue;
+        const size = fs.statSync(file).size;
+        if (size > budget) {
+          this.log(`Not forwarding ${path.basename(file)} (${size} bytes): over the ${MAX_FILE_BYTES}-byte limit`);
+          continue;
+        }
+        budget -= size;
         attachments.push({
           placeholder: file,
           name: path.basename(file),
@@ -521,7 +533,7 @@ export class NodeService {
       const ext = path.extname(payload.image.name).replace(/[^A-Za-z0-9.]/g, "").slice(0, 8);
       const file = path.join(
         this.deps.mediaDir,
-        `node-out-${payload.from.nodeId}-${Date.now().toString(36)}${ext}`
+        `node-out-${payload.from.nodeId}-${crypto.randomBytes(8).toString("hex")}${ext}`
       );
       fs.mkdirSync(this.deps.mediaDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(file, Buffer.from(payload.image.data, "base64"), { mode: 0o600 });

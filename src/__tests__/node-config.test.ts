@@ -42,6 +42,13 @@ describe("parseNodeConfig", () => {
     expect(c.discovery).toBe(false);
   });
 
+  it("reads the address to bind to, all interfaces when unset", () => {
+    const secret = "a-long-enough-shared-secret";
+    expect(parseNodeConfig({ node: { secret } }).bindHost).toBeUndefined();
+    expect(parseNodeConfig({ node: { secret, bindHost: " " } }).bindHost).toBeUndefined();
+    expect(parseNodeConfig({ node: { secret, bindHost: " 100.64.0.5 " } }).bindHost).toBe("100.64.0.5");
+  });
+
   it("ignores invalid ports", () => {
     const c = parseNodeConfig({ node: { secret: SECRET, port: 70000, discoveryPort: "x" } });
     expect(c.port).toBe(DEFAULT_NODE_PORT);

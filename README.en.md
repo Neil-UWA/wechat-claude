@@ -184,6 +184,11 @@ wechat-claude daemon restart
   other node has to be able to call this one back: behind NAT, set
   `wechat-claude node advertise <public address>` (and forward the port), or use
   a VPN address such as Tailscale's.
+- **Listening on one address only**: the TCP port listens on every interface by
+  default (LAN discovery and adding by IP need other machines to reach it). If
+  your nodes only talk over a VPN, `wechat-claude node bind <this machine's VPN
+  address>` (e.g. a Tailscale 100.x address) listens there alone; `node bind
+  all` goes back to the default.
 
 **3. Control**
 
@@ -301,7 +306,7 @@ wechat-claude daemon log         # Tail the daemon log
 wechat-claude node               # Multiple nodes: this node's state and the nodes it knows
 wechat-claude node init          # Make a shared secret and enable multi-node (first machine)
 wechat-claude node secret <s>    # Join using another node's secret
-wechat-claude node add <address> # Add a node on another network (also name/port/discovery/advertise/rm/on/off)
+wechat-claude node add <address> # Add a node on another network (also name/port/discovery/advertise/bind/rm/on/off)
 wechat-claude remove-hook        # remove the hooks setup added (rename, auto-attach; run before uninstalling)
 ```
 
@@ -493,9 +498,12 @@ wechat-claude executes code on your machine in response to chat messages. Read
 
 - Multiple nodes: anyone with the shared secret can send commands to all your
   nodes (`/run -y` included) — keep it like a password. Every request and
-  answer between nodes is HMAC-signed with it, with a timestamp and a replay
-  nonce; the content itself is **not encrypted**, so across the internet use a
-  VPN (e.g. Tailscale) or another encrypted channel. Turn it off with
+  answer between nodes is HMAC-signed with it, with a timestamp, a replay nonce
+  and the id of the node it is for (a request to A cannot be replayed to B);
+  the content itself is **not encrypted**, so across the internet use a VPN
+  (e.g. Tailscale) or another encrypted channel, and `wechat-claude node bind
+  <VPN address>` to listen on that interface only. The files forwarded with one
+  message may total up to 40 MB. Turn it off with
   `wechat-claude node off` when you don't need it.
 
 ## Troubleshooting

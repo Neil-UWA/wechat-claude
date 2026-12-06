@@ -11,7 +11,7 @@ import path from "node:path";
 import { decodeRemoteUser } from "./remote-user.js";
 import { type NodeConfig, readNodeConfig } from "./node-config.js";
 import { NodeRegistry } from "./node-registry.js";
-import { type SendPayload, type SendResult, callNode } from "./node-transport.js";
+import { MAX_FILE_BYTES, type SendPayload, type SendResult, callNode } from "./node-transport.js";
 
 export type RelayContext = {
   config: NodeConfig;
@@ -43,6 +43,10 @@ export async function relaySend(
   if ("text" in content) {
     payload.text = content.text;
   } else {
+    const size = fs.statSync(content.imagePath).size;
+    if (size > MAX_FILE_BYTES) {
+      throw new Error(`Cannot relay ${content.imagePath}: ${size} bytes is over the ${MAX_FILE_BYTES}-byte limit`);
+    }
     payload.image = {
       name: path.basename(content.imagePath),
       data: fs.readFileSync(content.imagePath).toString("base64"),
@@ -52,6 +56,7 @@ export async function relaySend(
   const result = await callNode<SendResult>({
     secret: ctx.config.secret,
     selfId: payload.from.nodeId,
+    to: origin.id,
     host: origin.host,
     port: origin.port,
     path: "/v1/send",

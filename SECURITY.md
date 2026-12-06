@@ -36,11 +36,14 @@ Key facts to understand:
   included — so **the shared secret is as powerful as your WeChat account**:
   anyone holding it can drive every node. Every request, answer and
   announcement is HMAC-SHA256 signed with it, timestamped (±2 min) and carries
-  a nonce that is refused if reused; a node found on the LAN is trusted only
+  a nonce that is refused if reused; every request also names the node it is
+  for, so one captured on its way to one node is refused by the others (whose
+  nonce caches never saw it); a node found on the LAN is trusted only
   after it answers a signed challenge at that address. Traffic is **not
   encrypted**: across untrusted networks, connect nodes over a VPN (e.g.
-  Tailscale) rather than exposing the port. `wechat-claude node off` turns it
-  off.
+  Tailscale) rather than exposing the port. The TCP port listens on every
+  interface unless `wechat-claude node bind <address>` pins it to one.
+  `wechat-claude node off` turns it off.
 - **Run only on machines you control.** Do not run the daemon on shared or
   multi-user hosts, and do not expose it to untrusted contacts.
 
@@ -49,7 +52,8 @@ Key facts to understand:
 - Keep the bot conversation private (a single-user chat).
 - Use `/run -y` only when you are actively watching the task.
 - If you use multiple nodes, keep the secret private, firewall port 47321 to
-  your own machines, and rotate it with `wechat-claude node init --force` (then
+  your own machines (or, when they only meet over a VPN, `wechat-claude node
+  bind <VPN address>` so it is not listening anywhere else), and rotate it with `wechat-claude node init --force` (then
   `node secret` on every other node) if it may have leaked.
 - Review `~/.claude/wechat/config.json` `repoDirs` — only list directories you
   are comfortable running tasks in.

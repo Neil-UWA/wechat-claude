@@ -8,12 +8,14 @@
 //   No entry means the user is controlling this node.
 //
 // The daemon writes it; an MCP server reads it to relay a reply back to the
-// node a message came from. Writes are atomic (temp file + rename), so a
-// reader never sees half a file.
+// node a message came from; `wechat-claude node add/rm` writes it from another
+// process. Every read-modify-write holds the file lock, so the CLI and the
+// daemon cannot lose each other's updates, and writes are atomic (temp file +
+// rename), so a reader never sees half a file.
 
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
+import { withFileLock } from "./file-lock.js";
+import { readJsonObject, writeJsonAtomic } from "./json-file.js";
 import { NODES_FILE } from "./paths.js";
 import { isNodeId } from "./remote-user.js";
 
@@ -75,17 +77,10 @@ export type PeerUpdate = {
 export class NodeRegistry {
   constructor(private readonly file: string = NODES_FILE) {}
 
+  // Without the lock: a read-only caller sees the last complete write. A file
+  // without a self id gets one here, which only mutate() keeps.
   private read(): NodesFile {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(fs.readFileSync(this.file, "utf-8"));
-    } catch {
-      parsed = undefined;
-    }
-    const obj =
-      typeof parsed === "object" && parsed !== null
-        ? (parsed as Record<string, unknown>)
-        : {};
+    const obj = readJsonObject(this.file) ?? {};
     const selfRaw = obj.self as Record<string, unknown> | undefined;
     const selfId =
       typeof selfRaw?.id === "string" && isNodeId(selfRaw.id) ? selfRaw.id : undefined;
@@ -96,34 +91,24 @@ export class NodeRegistry {
         if (typeof id === "string") control[user] = id;
       }
     }
-    const data: NodesFile = { self: { id: selfId ?? newNodeId() }, peers, control };
-    // The id has to be the same the next time it is read.
-    if (selfId === undefined) this.write(data);
-    return data;
-  }
-
-  private write(data: NodesFile): void {
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-      fs.renameSync(tmp, this.file);
-    } catch {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {}
-    }
+    return { self: { id: selfId ?? newNodeId() }, peers, control };
   }
 
   private mutate<T>(fn: (data: NodesFile) => T): T {
-    const data = this.read();
-    const result = fn(data);
-    this.write(data);
-    return result;
+    return withFileLock(this.file, () => {
+      const data = this.read();
+      const result = fn(data);
+      writeJsonAtomic(this.file, data);
+      return result;
+    });
   }
 
+  // Made once, under the lock, so two processes reading a new file at once
+  // still agree on it.
   selfId(): string {
-    return this.read().self.id;
+    const stored = readJsonObject(this.file)?.self as Record<string, unknown> | undefined;
+    if (typeof stored?.id === "string" && isNodeId(stored.id)) return stored.id;
+    return this.mutate((data) => data.self.id);
   }
 
   // Oldest first: the order /node numbers them in.

@@ -8,6 +8,7 @@
 //     "discoveryPort": 47322,   // UDP, LAN announcements
 //     "discovery": true,        // announce and listen on the LAN
 //     "advertiseHost": "1.2.3.4", // the address other nodes should call back
+//     "bindHost": "100.64.0.5",   // listen on this address only; default: all
 //     "enabled": true
 //   }
 
@@ -29,6 +30,9 @@ export type NodeConfig = {
   discoveryPort: number;
   discovery: boolean;
   advertiseHost?: string;
+  // The local address the TCP server listens on (e.g. a Tailscale/VPN one);
+  // unset: every interface, which LAN peers and `node add` by IP need.
+  bindHost?: string;
 };
 
 export function defaultNodeName(): string {
@@ -62,6 +66,10 @@ export function parseNodeConfig(root: Record<string, unknown> | null): NodeConfi
     advertiseHost:
       typeof node.advertiseHost === "string" && node.advertiseHost.trim() !== ""
         ? node.advertiseHost.trim()
+        : undefined,
+    bindHost:
+      typeof node.bindHost === "string" && node.bindHost.trim() !== ""
+        ? node.bindHost.trim()
         : undefined,
   };
   if (secret === "") config.disabledReason = "no-secret";

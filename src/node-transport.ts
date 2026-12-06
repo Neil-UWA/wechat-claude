@@ -18,7 +18,11 @@ import {
   verifyResponse,
 } from "./node-auth.js";
 
-export const MAX_BODY_BYTES = 25 * 1024 * 1024;
+export const MAX_BODY_BYTES = 64 * 1024 * 1024;
+// The most file bytes one request may carry (the attachments of a forwarded
+// message, or a relayed image). Base64 grows them by 4/3, and the rest of the
+// JSON needs room too: 40 MiB of files is ~53.4 MiB on the wire.
+export const MAX_FILE_BYTES = 40 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
 
 export type NodeInfo = {
@@ -177,6 +181,8 @@ function parseSend(v: unknown): SendPayload | undefined {
 
 export function startNodeServer(opts: {
   secret: string;
+  // This node's id: requests addressed to another node are refused.
+  selfId: string;
   port: number;
   host?: string;
   handlers: NodeHandlers;
@@ -216,6 +222,13 @@ export function startNodeServer(opts: {
           return;
         }
         nonce = auth.nonce;
+        // A request for another node was captured and replayed here; one
+        // naming no node at all is only acceptable as a first hello.
+        if (auth.to !== opts.selfId && !(auth.to === "" && url.pathname === "/v1/hello")) {
+          log(`Node request refused from ${normalizeAddress(req.socket.remoteAddress)}: addressed to ${auth.to || "no node"}`);
+          reply(403, { error: auth.to ? `addressed to node ${auth.to}, not this one` : "request names no node" });
+          return;
+        }
         let parsed: unknown;
         try {
           parsed = JSON.parse(body);
@@ -265,7 +278,7 @@ export function startNodeServer(opts: {
 
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(opts.port, opts.host ?? "0.0.0.0", () => {
+    server.listen(opts.port, opts.host || "0.0.0.0", () => {
       server.off("error", reject);
       const port = (server.address() as AddressInfo).port;
       resolve({
@@ -288,6 +301,8 @@ function urlHost(host: string): string {
 export async function callNode<T>(opts: {
   secret: string;
   selfId: string;
+  // The id of the node expected at host:port; only a hello may leave it out.
+  to?: string;
   host: string;
   port: number;
   path: "/v1/hello" | "/v1/message" | "/v1/send";
@@ -298,7 +313,7 @@ export async function callNode<T>(opts: {
   const nonce = newNonce();
   const headers = signRequest(
     opts.secret,
-    { method: "POST", path: opts.path, nodeId: opts.selfId, body },
+    { method: "POST", path: opts.path, nodeId: opts.selfId, to: opts.to, body },
     Date.now(),
     nonce
   );

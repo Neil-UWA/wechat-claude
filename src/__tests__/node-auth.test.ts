@@ -21,6 +21,20 @@ function request(headers: Record<string, string>, over: Partial<typeof parts> = 
 }
 
 describe("request signing", () => {
+  it("signs the recipient: it is reported, and cannot be changed or dropped", () => {
+    const headers = signRequest(SECRET, { ...parts, to: "fedcba9876543210" });
+    expect(verifyRequest(SECRET, request(headers), new NonceCache())).toMatchObject({
+      ok: true,
+      to: "fedcba9876543210",
+    });
+    const moved = { ...headers, "x-wc-to": "0000000000000000" };
+    expect(verifyRequest(SECRET, request(moved), new NonceCache()).ok).toBe(false);
+    const { "x-wc-to": _dropped, ...unaddressed } = headers;
+    expect(verifyRequest(SECRET, request(unaddressed), new NonceCache()).ok).toBe(false);
+    // Without a recipient, `to` is empty.
+    expect(verifyRequest(SECRET, request(signRequest(SECRET, parts)), new NonceCache())).toMatchObject({ to: "" });
+  });
+
   it("accepts a correctly signed request and names its sender", () => {
     const headers = signRequest(SECRET, parts);
     const r = verifyRequest(SECRET, request(headers), new NonceCache());
