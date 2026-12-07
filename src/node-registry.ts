@@ -6,6 +6,8 @@
 //   this one. A peer's number in /node is its position here (oldest first).
 // - `control`: WeChat user -> the peer that user's messages are forwarded to.
 //   No entry means the user is controlling this node.
+// - `removed`: peers the user removed here (id -> when). They are refused and
+//   not rediscovered, so a removal sticks, until the user adds them again.
 //
 // The daemon writes it; an MCP server reads it to relay a reply back to the
 // node a message came from; `wechat-claude node add/rm` writes it from another
@@ -38,6 +40,7 @@ type NodesFile = {
   self: { id: string };
   peers: Peer[];
   control: Record<string, string>;
+  removed: Record<string, number>;
 };
 
 // A peer is online when it answered within this long. The heartbeat calls
@@ -91,7 +94,13 @@ export class NodeRegistry {
         if (typeof id === "string") control[user] = id;
       }
     }
-    return { self: { id: selfId ?? newNodeId() }, peers, control };
+    const removed: Record<string, number> = {};
+    if (typeof obj.removed === "object" && obj.removed !== null) {
+      for (const [id, at] of Object.entries(obj.removed as Record<string, unknown>)) {
+        if (isNodeId(id) && typeof at === "number") removed[id] = at;
+      }
+    }
+    return { self: { id: selfId ?? newNodeId() }, peers, control, removed };
   }
 
   private mutate<T>(fn: (data: NodesFile) => T): T {
@@ -132,10 +141,13 @@ export class NodeRegistry {
         existing.host = update.host;
         existing.port = update.port;
         if (existing.source !== "manual") existing.source = update.source;
+        if (update.source === "manual") delete data.removed[update.id];
         existing.lastSeen = now;
         delete existing.lastError;
         return { ...existing };
       }
+      // Adding by hand is how a removed node comes back.
+      if (update.source === "manual") delete data.removed[update.id];
       const peer: Peer = { ...update, addedAt: now, lastSeen: now };
       data.peers.push(peer);
       return { ...peer };
@@ -158,9 +170,11 @@ export class NodeRegistry {
     });
   }
 
-  // Removes the peer and every user's control of it.
-  remove(id: string): boolean {
+  // Removes the peer and every user's control of it. `block`: the user removed
+  // it here, so refuse it from now on (isRemoved); not when it removed us.
+  remove(id: string, opts: { block?: boolean } = {}): boolean {
     return this.mutate((data) => {
+      if (opts.block) data.removed[id] = Date.now();
       const before = data.peers.length;
       data.peers = data.peers.filter((p) => p.id !== id);
       for (const [user, target] of Object.entries(data.control)) {
@@ -212,6 +226,10 @@ export class NodeRegistry {
   // The number /node shows for a peer (1-based), or 0 if it is unknown.
   numberOf(id: string): number {
     return this.list().findIndex((p) => p.id === id) + 1;
+  }
+
+  isRemoved(id: string): boolean {
+    return id in this.read().removed;
   }
 
   getControl(userId: string): string | undefined {

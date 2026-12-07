@@ -216,6 +216,51 @@ describe("1. discovery on the same network", () => {
   });
 });
 
+describe("removing a node", () => {
+  it("removes it on both sides, and it stays removed until added again", async () => {
+    const { a, b } = await controlled();
+    await a.service.handleIncoming(msg("/node rm beta"));
+    expect(lastSent(a)).toContain("Removed node beta; it removes this node too.");
+    expect(a.registry.list()).toEqual([]);
+    expect(b.registry.get(a.service.id)).toBeUndefined();
+
+    // b cannot add it back, nor sneak back in with a hello.
+    await expect(b.service.addPeer(`127.0.0.1:${a.service.port}`)).rejects.toThrow("removed by that node");
+    expect(a.registry.list()).toEqual([]);
+
+    // Adding it by hand on the removing side brings it back on both.
+    await a.service.handleIncoming(msg(`/node add 127.0.0.1:${b.service.port}`));
+    expect(a.registry.get(b.service.id)?.source).toBe("manual");
+    expect(b.registry.get(a.service.id)).toBeDefined();
+  });
+
+  it("a node that missed the goodbye forgets the remover at its next contact", async () => {
+    const { a, b } = await controlled();
+    const known = b.registry.get(a.service.id);
+    await a.service.handleIncoming(msg("/node rm 1"));
+    // As if the goodbye never arrived (b was offline, or cannot be called).
+    if (known) b.registry.upsert(known);
+    await b.service.checkPeers();
+    expect(b.registry.get(a.service.id)).toBeUndefined();
+  });
+
+  it("does not rediscover a removed node on the LAN", async () => {
+    const a = await makeNode("alpha", { discovery: true });
+    const b = await makeNode("beta", { discovery: true });
+    a.targets = [{ host: "127.0.0.1", port: b.service.discoveryPort ?? 0 }];
+    b.targets = [{ host: "127.0.0.1", port: a.service.discoveryPort ?? 0 }];
+    a.service.announceNow();
+    b.service.announceNow();
+    await waitFor(() => a.registry.list().length === 1 && b.registry.list().length === 1);
+    await a.service.handleIncoming(msg("/node rm beta"));
+    a.service.announceNow();
+    b.service.announceNow();
+    await new Promise((r) => setTimeout(r, 400));
+    expect(a.registry.list()).toEqual([]);
+    expect(b.registry.list()).toEqual([]);
+  });
+});
+
 describe("2. adding a node by address", () => {
   it("/node add registers both sides", async () => {
     const a = await makeNode("alpha");

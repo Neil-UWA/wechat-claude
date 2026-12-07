@@ -111,8 +111,12 @@ describe("wechat-claude node", () => {
     expect(await e.run("list")).toBe(0);
     expect(e.text()).toMatch(/1\. far-away {2}127\.0\.0\.1:\d+ {2}online {2}\[manual\]/);
 
+    const remoteRegistry = new NodeRegistry(path.join(dir, "remote-nodes.json"));
+    expect(remoteRegistry.get(e.registry.selfId())).toBeDefined();
     expect(await e.run("rm", "far-away")).toBe(0);
     expect(e.registry.list()).toEqual([]);
+    // The other node was told, and forgot this one too.
+    expect(remoteRegistry.get(e.registry.selfId())).toBeUndefined();
     expect(await e.run("rm", "far-away")).toBe(1);
   });
 

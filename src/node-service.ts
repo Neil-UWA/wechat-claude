@@ -32,7 +32,9 @@ import {
   type PollResult,
   type SendPayload,
   type SendResult,
+  type NodePath,
   MAX_FILE_BYTES,
+  isRemovedError,
   NodeCallError,
   callNode,
   startNodeServer,
@@ -217,6 +219,8 @@ export class NodeService {
         message: (payload) => this.onMessage(payload),
         send: (payload) => this.onSend(payload),
         poll: (payload, from, gone) => this.onPoll(payload, from, gone),
+        bye: (from) => this.onBye(from),
+        refuses: (from) => this.registry.isRemoved(from),
       },
     });
     this.log(`Node "${this.name}" (${this.id}) listening on port ${this.server.port}`);
@@ -266,23 +270,33 @@ export class NodeService {
 
   // -- peers ----------------------------------------------------------------
 
-  private call<T>(
+  private async call<T>(
     // id: who we expect to answer; unknown only for a first hello.
     peer: { host: string; port: number; id?: string },
-    p: "/v1/hello" | "/v1/message" | "/v1/send",
+    p: NodePath,
     body: unknown,
-    timeoutMs?: number
+    timeoutMs?: number,
+    signal?: AbortSignal
   ): Promise<T> {
-    return callNode<T>({
-      secret: this.deps.config.secret,
-      selfId: this.id,
-      to: peer.id,
-      host: peer.host,
-      port: peer.port,
-      path: p,
-      body,
-      timeoutMs,
-    });
+    try {
+      return await callNode<T>({
+        secret: this.deps.config.secret,
+        selfId: this.id,
+        to: peer.id,
+        host: peer.host,
+        port: peer.port,
+        path: p,
+        body,
+        timeoutMs,
+        signal,
+      });
+    } catch (err) {
+      // It removed us, and we missed its goodbye: forget it too.
+      if (peer.id && isRemovedError(err) && this.registry.remove(peer.id)) {
+        this.log(`Node ${peer.id} removed this node; removed it here too`);
+      }
+      throw err;
+    }
   }
 
   // Call an address and trust what answers only if it signs its answer with
@@ -327,6 +341,8 @@ export class NodeService {
   }
 
   private async onCandidate(c: Candidate): Promise<void> {
+    // Removed here: it stays removed until added by hand.
+    if (this.registry.isRemoved(c.id)) return;
     const existing = this.registry.get(c.id);
     // Nothing new, unless it only knows us so far: one that introduced
     // itself (inbound) and is now heard on the LAN is checked, and so shown,
@@ -355,6 +371,25 @@ export class NodeService {
       .finally(() => this.verifying.delete(c.id));
     this.verifying.set(c.id, attempt);
     await attempt;
+  }
+
+  // Forget a peer on both sides: tell it to forget us (best effort; if it is
+  // unreachable now, our refusals tell it later), and refuse it from now on.
+  async removePeer(peer: Peer): Promise<void> {
+    this.registry.remove(peer.id, { block: true });
+    this.pollers.get(peer.id)?.abort();
+    try {
+      await this.call(peer, "/v1/bye", {}, 3_000);
+    } catch {}
+  }
+
+  // A peer removed us.
+  private onBye(from: string): void {
+    const peer = this.registry.get(from);
+    if (!peer) return;
+    this.registry.remove(from);
+    this.pollers.get(from)?.abort();
+    this.log(`Node "${peer.name}" (${from}) removed this node; removed it here too`);
   }
 
   async addPeer(addr: string): Promise<Peer> {
@@ -488,7 +523,7 @@ export class NodeService {
         const peer = this.registry.find(cmd.selector);
         if (!peer) return m.nodeNotFound(cmd.selector);
         const wasControlling = this.registry.getControl(userId) === peer.id;
-        this.registry.remove(peer.id);
+        await this.removePeer(peer);
         return m.nodeRemoved(peer.name, wasControlling);
       }
       case "use": {
@@ -611,17 +646,13 @@ export class NodeService {
       if (!peer) return;
       let result: PollResult;
       try {
-        result = await callNode<PollResult>({
-          secret: this.deps.config.secret,
-          selfId: this.id,
-          to: peer.id,
-          host: peer.host,
-          port: peer.port,
-          path: "/v1/poll",
-          body: { acks, waitMs: POLL_WAIT_MS },
-          timeoutMs: POLL_WAIT_MS + 10_000,
-          signal,
-        });
+        result = await this.call<PollResult>(
+          peer,
+          "/v1/poll",
+          { acks, waitMs: POLL_WAIT_MS },
+          POLL_WAIT_MS + 10_000,
+          signal
+        );
       } catch {
         // Unreachable, or not running this version yet: try again later. The
         // heartbeat reports the peer's state.

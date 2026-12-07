@@ -14,7 +14,7 @@
 
 import { CONFIG_FILE } from "./paths.js";
 import { MIN_SECRET_LENGTH, generateSecret } from "./node-auth.js";
-import { readNodeConfig, updateNodeConfig } from "./node-config.js";
+import { type NodeConfig, readNodeConfig, updateNodeConfig } from "./node-config.js";
 import { NodeRegistry, isOnline } from "./node-registry.js";
 import { NodeService, parseNodeAddress } from "./node-service.js";
 
@@ -41,6 +41,19 @@ export function nodeCliUsage(): string {
     "  list                  show this node and the nodes it knows",
     "  on | off              enable or disable multi-node on this machine",
   ].join("\n");
+}
+
+// For one call to another node (a hello, a goodbye): never started, so no
+// server and no discovery; its registry calls create this node's id.
+function cliService(config: NodeConfig, registry: NodeRegistry): NodeService {
+  return new NodeService({
+    config,
+    registry,
+    routeLocal: () => undefined,
+    sendText: () => Promise.reject(new Error("not available from the CLI")),
+    sendImage: () => Promise.reject(new Error("not available from the CLI")),
+    mediaDir: "",
+  });
 }
 
 export async function runNodeCli(args: string[], env: NodeCliEnv): Promise<number> {
@@ -157,17 +170,8 @@ export async function runNodeCli(args: string[], env: NodeCliEnv): Promise<numbe
         out("Usage: wechat-claude node add <host[:port]>");
         return 1;
       }
-      // Only the hello is needed: no server, no discovery.
-      const service = new NodeService({
-        config,
-        registry,
-        routeLocal: () => undefined,
-        sendText: () => Promise.reject(new Error("not available from the CLI")),
-        sendImage: () => Promise.reject(new Error("not available from the CLI")),
-        mediaDir: "",
-      });
       try {
-        const peer = await service.addPeer(arg);
+        const peer = await cliService(config, registry).addPeer(arg);
         out(`Added node ${registry.numberOf(peer.id)}. ${peer.name} (${peer.host}:${peer.port}).`);
         return 0;
       } catch (err) {
@@ -187,7 +191,8 @@ export async function runNodeCli(args: string[], env: NodeCliEnv): Promise<numbe
         out(`No node "${arg}".`);
         return 1;
       }
-      registry.remove(peer.id);
+      // On both sides: the other node is told to forget this one.
+      await cliService(readNodeConfig(file), registry).removePeer(peer);
       out(`Removed node ${peer.name}.`);
       return 0;
     }

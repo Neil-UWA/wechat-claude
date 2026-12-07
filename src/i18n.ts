@@ -380,7 +380,7 @@ const zh: Msgs = {
     "/node 2 — 控制 2 号节点：之后所有消息和命令都转发给它处理，结果由本微信通知你",
     "/node local — 回到本机",
     "/node add 1.2.3.4[:47321] — 不在同一局域网时，按 IP 手动添加",
-    "/node rm 2 — 删除 2 号节点",
+    "/node rm 2 — 删除 2 号节点（两边都删除）",
     "同一局域网的节点会自动发现（各节点需配置相同的 secret：wechat-claude node secret）",
   ].join("\n"),
   nodeDisabled: (reason) =>
@@ -413,7 +413,8 @@ const zh: Msgs = {
   nodeAddFailed: (addr, err) => `❌ 无法添加 ${addr}：${err}\n请确认对方 daemon 在运行、端口可达、两边 secret 相同。`,
   nodeAddSelf: "这是本机自己的地址。",
   nodeRmUsage: "用法: /node rm <编号|名字>",
-  nodeRemoved: (name, wasControlling) => `已删除节点 ${name}。${wasControlling ? "你之前在控制它，现已回到本机。" : ""}`,
+  nodeRemoved: (name, wasControlling) =>
+    `已删除节点 ${name}，它那边也会删除本机。${wasControlling ? "你之前在控制它，现已回到本机。" : ""}要重新连上，用 /node add 添加。`,
   nodeForwardFailed: (name, err) => `⚠️ 无法转发到节点 ${name}：${err}\n消息没有送达。/node 查看状态，/node local 回到本机。`,
   nodeControlGone: "你控制的节点已被删除，已回到本机，本条消息由本机处理。",
   nodeReplyTag: (name) => `【${name}】`,
@@ -584,7 +585,7 @@ const en: Msgs = {
     "/node 2 — control node #2: every message and command is forwarded there, and its results come back here",
     "/node local — back to this machine",
     "/node add 1.2.3.4[:47321] — add a node on another network by IP",
-    "/node rm 2 — remove node #2",
+    "/node rm 2 — remove node #2 (on both sides)",
     "Nodes on the same LAN find each other (all nodes need the same secret: wechat-claude node secret)",
   ].join("\n"),
   nodeDisabled: (reason) =>
@@ -617,7 +618,8 @@ const en: Msgs = {
   nodeAddFailed: (addr, err) => `❌ Couldn't add ${addr}: ${err}\nCheck its daemon is running, the port is reachable, and both sides share the secret.`,
   nodeAddSelf: "That's this machine's own address.",
   nodeRmUsage: "Usage: /node rm <number|name>",
-  nodeRemoved: (name, wasControlling) => `Removed node ${name}.${wasControlling ? " You were controlling it; you're back on this machine." : ""}`,
+  nodeRemoved: (name, wasControlling) =>
+    `Removed node ${name}; it removes this node too.${wasControlling ? " You were controlling it; you're back on this machine." : ""} To connect again, /node add it.`,
   nodeForwardFailed: (name, err) => `⚠️ Couldn't forward to node ${name}: ${err}\nThe message was not delivered. /node for status, /node local to come back.`,
   nodeControlGone: "The node you were controlling was removed; you're back on this machine, which handles this message.",
   nodeReplyTag: (name) => `[${name}]`,

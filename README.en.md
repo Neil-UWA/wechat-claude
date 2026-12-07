@@ -202,7 +202,7 @@ wechat-claude daemon restart
 | `/node <number\|name>` | Control that node: **every message and command** you send afterwards (`/ls`, `/run`, `/use`, plain messages, images…) is forwarded there and handled as if it came from that node's own WeChat |
 | `/node local` | Back to this machine (or `/node 0`) |
 | `/node add <address>` | Add a node by address |
-| `/node rm <number\|name>` | Remove a node |
+| `/node rm <number\|name>` | Remove a node, on both sides; it is not rediscovered until you `/node add` it again |
 | `/node help` | Multi-node help |
 
 When the controlled node is done, its replies (command output, Claude's

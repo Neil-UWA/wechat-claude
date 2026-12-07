@@ -4,6 +4,7 @@
 //   POST /v1/hello    who are you — and remember me (mutual registration)
 //   POST /v1/message  a WeChat message forwarded for this node to handle
 //   POST /v1/send     send this to your WeChat user (a reply going home)
+//   POST /v1/bye      I removed you: forget me too
 //   POST /v1/poll     any replies waiting for me? (for a node that cannot be
 //                     called, and so collects its replies; see node-spool.ts)
 
@@ -76,7 +77,15 @@ export type PollPayload = { acks: SpoolOutcome[]; waitMs: number };
 export type PollResult = { entries: SpoolEntry[] };
 export const MAX_POLL_WAIT_MS = 25_000;
 
-export type NodePath = "/v1/hello" | "/v1/message" | "/v1/send" | "/v1/poll";
+export type NodePath = "/v1/hello" | "/v1/message" | "/v1/send" | "/v1/poll" | "/v1/bye";
+
+// The error a node answers a peer it removed with; that peer then forgets it
+// too (the goodbye may have been missed).
+export const REMOVED_ERROR = "removed by that node";
+
+export function isRemovedError(err: unknown): boolean {
+  return err instanceof NodeCallError && err.kind === "remote" && err.message === REMOVED_ERROR;
+}
 
 export type NodeHandlers = {
   hello(info: NodeInfo, remoteAddress: string): NodeInfo | Promise<NodeInfo>;
@@ -84,6 +93,9 @@ export type NodeHandlers = {
   send(payload: SendPayload, fromNodeId: string): Promise<SendResult>;
   // `gone`: true once the caller hung up, so a long poll can stop waiting.
   poll(payload: PollPayload, fromNodeId: string, gone: () => boolean): Promise<PollResult>;
+  bye(fromNodeId: string): void;
+  // True for a node this one refuses (the user removed it).
+  refuses(fromNodeId: string): boolean;
 };
 
 export class NodeCallError extends Error {
@@ -254,6 +266,10 @@ export function startNodeServer(opts: {
           reply(403, { error: auth.to ? `addressed to node ${auth.to}, not this one` : "request names no node" });
           return;
         }
+        if (opts.handlers.refuses(auth.nodeId)) {
+          reply(403, { error: REMOVED_ERROR });
+          return;
+        }
         let parsed: unknown;
         try {
           parsed = JSON.parse(body);
@@ -290,6 +306,11 @@ export function startNodeServer(opts: {
             }
             const result = await opts.handlers.send(payload, auth.nodeId);
             reply(200, result);
+            return;
+          }
+          case "/v1/bye": {
+            opts.handlers.bye(auth.nodeId);
+            reply(200, { ok: true });
             return;
           }
           case "/v1/poll": {
