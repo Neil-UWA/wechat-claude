@@ -4,10 +4,13 @@
 //   POST /v1/hello    who are you — and remember me (mutual registration)
 //   POST /v1/message  a WeChat message forwarded for this node to handle
 //   POST /v1/send     send this to your WeChat user (a reply going home)
+//   POST /v1/poll     any replies waiting for me? (for a node that cannot be
+//                     called, and so collects its replies; see node-spool.ts)
 
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Quote, SentChunk } from "./types.js";
+import type { SpoolEntry, SpoolOutcome } from "./node-spool.js";
 import {
   H_SIG,
   NonceCache,
@@ -67,10 +70,20 @@ export type SendPayload = {
 
 export type SendResult = { chunks: SentChunk[]; imageIds: string[] };
 
+// What the poller did with the entries of its last poll, and how long to hold
+// this one open waiting for more.
+export type PollPayload = { acks: SpoolOutcome[]; waitMs: number };
+export type PollResult = { entries: SpoolEntry[] };
+export const MAX_POLL_WAIT_MS = 25_000;
+
+export type NodePath = "/v1/hello" | "/v1/message" | "/v1/send" | "/v1/poll";
+
 export type NodeHandlers = {
   hello(info: NodeInfo, remoteAddress: string): NodeInfo | Promise<NodeInfo>;
   message(payload: ForwardPayload, fromNodeId: string): Promise<void>;
   send(payload: SendPayload, fromNodeId: string): Promise<SendResult>;
+  // `gone`: true once the caller hung up, so a long poll can stop waiting.
+  poll(payload: PollPayload, fromNodeId: string, gone: () => boolean): Promise<PollResult>;
 };
 
 export class NodeCallError extends Error {
@@ -179,6 +192,18 @@ function parseSend(v: unknown): SendPayload | undefined {
   return { toUserId: v.toUserId, from: { nodeId: f.nodeId, nodeName: f.nodeName }, text, image };
 }
 
+function parsePoll(v: unknown): PollPayload | undefined {
+  if (!isObject(v) || !Array.isArray(v.acks) || typeof v.waitMs !== "number") return undefined;
+  const acks = v.acks.filter(
+    (a): a is SpoolOutcome =>
+      isObject(a) &&
+      typeof a.id === "string" &&
+      (a.error === undefined || typeof a.error === "string") &&
+      (a.result === undefined || (isObject(a.result) && Array.isArray(a.result.chunks)))
+  );
+  return { acks, waitMs: Math.max(0, Math.min(v.waitMs, MAX_POLL_WAIT_MS)) };
+}
+
 export function startNodeServer(opts: {
   secret: string;
   // This node's id: requests addressed to another node are refused.
@@ -267,6 +292,18 @@ export function startNodeServer(opts: {
             reply(200, result);
             return;
           }
+          case "/v1/poll": {
+            const payload = parsePoll(parsed);
+            if (!payload) {
+              reply(400, { error: "invalid poll" });
+              return;
+            }
+            let gone = false;
+            res.on("close", () => (gone = true));
+            const result = await opts.handlers.poll(payload, auth.nodeId, () => gone);
+            reply(200, result);
+            return;
+          }
           default:
             reply(404, { error: "not found" });
         }
@@ -305,9 +342,11 @@ export async function callNode<T>(opts: {
   to?: string;
   host: string;
   port: number;
-  path: "/v1/hello" | "/v1/message" | "/v1/send";
+  path: NodePath;
   body: unknown;
   timeoutMs?: number;
+  // Cancels the call (a poller shutting down).
+  signal?: AbortSignal;
 }): Promise<T> {
   const body = JSON.stringify(opts.body);
   const nonce = newNonce();
@@ -323,7 +362,10 @@ export async function callNode<T>(opts: {
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body,
-      signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      signal: AbortSignal.any([
+        AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+        ...(opts.signal ? [opts.signal] : []),
+      ]),
     });
   } catch (err) {
     const name = err instanceof Error ? err.name : "";

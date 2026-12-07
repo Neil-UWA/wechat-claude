@@ -5,17 +5,35 @@
 // from each session's MCP server alike — so it works from nothing but what is
 // on disk: the node config (secret, name) and the registry (where the origin
 // node is).
+//
+// An origin that cannot be called (it accepts no incoming connections) gets
+// the reply through the spool instead: it collects it with its own poll
+// (node-spool.ts), and this waits for what it sent.
 
 import fs from "node:fs";
 import path from "node:path";
 import { decodeRemoteUser } from "./remote-user.js";
 import { type NodeConfig, readNodeConfig } from "./node-config.js";
 import { NodeRegistry } from "./node-registry.js";
-import { MAX_FILE_BYTES, type SendPayload, type SendResult, callNode } from "./node-transport.js";
+import {
+  MAX_FILE_BYTES,
+  NodeCallError,
+  type SendPayload,
+  type SendResult,
+  callNode,
+} from "./node-transport.js";
+import { awaitResult, enqueue } from "./node-spool.js";
+import { NODE_SPOOL_DIR } from "./paths.js";
+
+// How long a spooled reply waits for its origin to collect it. The origin
+// polls continuously, so this only runs out when it is down too.
+export const SPOOL_WAIT_MS = 120_000;
 
 export type RelayContext = {
   config: NodeConfig;
   registry: NodeRegistry;
+  spoolDir?: string;
+  spoolWaitMs?: number;
 };
 
 export type RelayContent =
@@ -53,17 +71,26 @@ export async function relaySend(
       caption: content.caption,
     };
   }
-  const result = await callNode<SendResult>({
-    secret: ctx.config.secret,
-    selfId: payload.from.nodeId,
-    to: origin.id,
-    host: origin.host,
-    port: origin.port,
-    path: "/v1/send",
-    body: payload,
-    // An image upload on the other side can take a while.
-    timeoutMs: payload.image ? 60_000 : 20_000,
-  });
+  let result: SendResult;
+  try {
+    result = await callNode<SendResult>({
+      secret: ctx.config.secret,
+      selfId: payload.from.nodeId,
+      to: origin.id,
+      host: origin.host,
+      port: origin.port,
+      path: "/v1/send",
+      body: payload,
+      // An image upload on the other side can take a while.
+      timeoutMs: payload.image ? 60_000 : 20_000,
+    });
+  } catch (err) {
+    // Only when it certainly did not arrive: a timeout may have been sent.
+    if (!(err instanceof NodeCallError && err.kind === "unreachable")) throw err;
+    const dir = ctx.spoolDir ?? NODE_SPOOL_DIR;
+    const id = enqueue(dir, origin.id, payload);
+    result = await awaitResult(dir, origin.id, id, ctx.spoolWaitMs ?? SPOOL_WAIT_MS);
+  }
   return {
     chunks: Array.isArray(result.chunks) ? result.chunks : [],
     imageIds: Array.isArray(result.imageIds) ? result.imageIds : [],

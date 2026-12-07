@@ -155,6 +155,8 @@ wechat-claude daemon restart
   `wechat-claude node add <地址>`）。双方会互相登记。对方需要能连回本机：如果本机在
   NAT 后面，用 `wechat-claude node advertise <公网地址>` 告诉对方回连地址（并做好端口映射），
   或者走 Tailscale 之类的 VPN 地址。
+- **不接受外部连接的机器**（公司管控的 Mac、严格的防火墙）：只要它能连到对方即可。它会对每个已知节点
+  保持一个长轮询，对方连不上它时会把回复先存起来，由它取走后用自己的微信发出。
 - **只监听某个地址**：TCP 端口默认监听所有网卡（局域网发现和按 IP 添加都需要别的机器能连进来）。
   如果节点之间只走 VPN，用 `wechat-claude node bind <本机 VPN 地址>`（如 Tailscale 的 100.x 地址）
   只在该地址上监听，`node bind all` 恢复默认。

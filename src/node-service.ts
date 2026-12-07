@@ -9,7 +9,9 @@
 //   commands, plain messages, /run. `/node local` comes back.
 // - Replies: the handling node sends to the user's remote address
 //   (remote-user.ts), which relays back here; this node sends it on, tagged
-//   with the node that answered.
+//   with the node that answered. A node that accepts no incoming connections
+//   still gets its replies: it keeps a long poll open to every peer, which
+//   hands over what it could not deliver (node-spool.ts).
 //
 // The daemon owns one NodeService. Everything it needs from the daemon comes
 // in through NodeServiceDeps, so tests can run several nodes in one process.
@@ -26,6 +28,8 @@ import {
   type ForwardPayload,
   type NodeInfo,
   type NodeServer,
+  type PollPayload,
+  type PollResult,
   type SendPayload,
   type SendResult,
   MAX_FILE_BYTES,
@@ -36,8 +40,24 @@ import {
 import { type Candidate, type Target, NodeDiscovery } from "./node-discovery.js";
 import { encodeRemoteUser, isRemoteUser } from "./remote-user.js";
 import { type RelayContent, relaySend } from "./node-relay.js";
+import { type SpoolOutcome, complete, pending } from "./node-spool.js";
+import { NODE_SPOOL_DIR } from "./paths.js";
 
 export const HEARTBEAT_MS = 30_000;
+const POLL_WAIT_MS = 20_000;
+const POLL_RETRY_MS = 30_000;
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done(): void {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done);
+  });
+}
 
 export type NodeServiceDeps = {
   config: NodeConfig;
@@ -49,6 +69,9 @@ export type NodeServiceDeps = {
   sendImage(userId: string, filePath: string, caption?: string): Promise<string[]>;
   // Where files that came with a forwarded message are saved.
   mediaDir: string;
+  // Replies waiting for nodes that cannot be called; default NODE_SPOOL_DIR.
+  spoolDir?: string;
+  spoolWaitMs?: number;
   log?(s: string): void;
   lang?(): Lang;
   version?: string;
@@ -57,6 +80,7 @@ export type NodeServiceDeps = {
   listenHost?: string;
   discoveryTargets?(): Target[];
   heartbeatMs?: number;
+  pollRetryMs?: number;
 };
 
 // ---------------------------------------------------------------------------
@@ -138,6 +162,8 @@ export class NodeService {
   private discovery: NodeDiscovery | undefined;
   private heartbeat: ReturnType<typeof setInterval> | undefined;
   private verifying = new Map<string, Promise<Peer | undefined>>();
+  private pollers = new Map<string, AbortController>();
+  private running = false;
   private readonly registry: NodeRegistry;
 
   constructor(private readonly deps: NodeServiceDeps) {
@@ -190,6 +216,7 @@ export class NodeService {
         hello: (info, remoteAddress) => this.onHello(info, remoteAddress),
         message: (payload) => this.onMessage(payload),
         send: (payload) => this.onSend(payload),
+        poll: (payload, from, gone) => this.onPoll(payload, from, gone),
       },
     });
     this.log(`Node "${this.name}" (${this.id}) listening on port ${this.server.port}`);
@@ -215,6 +242,8 @@ export class NodeService {
 
     this.heartbeat = setInterval(() => void this.checkPeers(), this.deps.heartbeatMs ?? HEARTBEAT_MS);
     this.heartbeat.unref?.();
+    this.running = true;
+    this.ensurePollers();
     void this.checkPeers();
   }
 
@@ -224,6 +253,9 @@ export class NodeService {
   }
 
   async stop(): Promise<void> {
+    this.running = false;
+    for (const poller of this.pollers.values()) poller.abort();
+    this.pollers.clear();
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
     await this.discovery?.stop();
@@ -271,7 +303,9 @@ export class NodeService {
     }
     // We reached it at host:port, so that is where it is — whatever it thinks
     // its own address is.
-    return this.registry.upsert({ id: info.id, name: info.name, host, port, source });
+    const peer = this.registry.upsert({ id: info.id, name: info.name, host, port, source });
+    this.ensurePollers();
+    return peer;
   }
 
   // A signed hello from another node: it is who it says (the signature) and
@@ -287,6 +321,7 @@ export class NodeService {
         source: existing?.source ?? "inbound",
       });
       if (!existing) this.log(`Node "${peer.name}" (${peer.id}) at ${peerAddr(peer)} introduced itself`);
+      this.ensurePollers();
     }
     return this.info();
   }
@@ -533,6 +568,84 @@ export class NodeService {
 
   // Another node sends one of our WeChat users something: a reply to a message
   // we forwarded. Tag it with who answered.
+  // -- replies for a node that cannot be called -----------------------------
+
+  private get spoolDir(): string {
+    return this.deps.spoolDir ?? NODE_SPOOL_DIR;
+  }
+
+  // A peer collects what could not be sent to it, after reporting what it did
+  // with the last batch. Held open until there is something, or waitMs.
+  private async onPoll(payload: PollPayload, from: string, gone: () => boolean): Promise<PollResult> {
+    for (const ack of payload.acks) complete(this.spoolDir, from, ack);
+    // Its poll is contact: it is online, even if we cannot call it.
+    this.registry.touch(from);
+    const end = Date.now() + payload.waitMs;
+    for (;;) {
+      const entries = pending(this.spoolDir, from, MAX_FILE_BYTES);
+      if (entries.length > 0 || Date.now() >= end || gone() || !this.running) return { entries };
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+
+  // One long poll per known peer, for as long as it is known.
+  private ensurePollers(): void {
+    if (!this.running) return;
+    for (const peer of this.registry.list()) {
+      if (this.pollers.has(peer.id)) continue;
+      const ac = new AbortController();
+      this.pollers.set(peer.id, ac);
+      void this.pollPeer(peer.id, ac.signal).finally(() => {
+        if (this.pollers.get(peer.id) === ac) this.pollers.delete(peer.id);
+      });
+    }
+  }
+
+  private async pollPeer(peerId: string, signal: AbortSignal): Promise<void> {
+    let acks: SpoolOutcome[] = [];
+    // What was sent for recent entries, so an entry handed out again (our ack
+    // got lost) is acknowledged without sending it twice.
+    const done = new Map<string, SpoolOutcome>();
+    while (!signal.aborted) {
+      const peer = this.registry.get(peerId);
+      if (!peer) return;
+      let result: PollResult;
+      try {
+        result = await callNode<PollResult>({
+          secret: this.deps.config.secret,
+          selfId: this.id,
+          to: peer.id,
+          host: peer.host,
+          port: peer.port,
+          path: "/v1/poll",
+          body: { acks, waitMs: POLL_WAIT_MS },
+          timeoutMs: POLL_WAIT_MS + 10_000,
+          signal,
+        });
+      } catch {
+        // Unreachable, or not running this version yet: try again later. The
+        // heartbeat reports the peer's state.
+        await sleep(this.deps.pollRetryMs ?? POLL_RETRY_MS, signal);
+        continue;
+      }
+      acks = [];
+      for (const entry of Array.isArray(result.entries) ? result.entries : []) {
+        let outcome = done.get(entry.id);
+        if (!outcome) {
+          try {
+            if (entry.payload?.from?.nodeId !== peerId) throw new Error("reply from another node");
+            outcome = { id: entry.id, result: await this.onSend(entry.payload) };
+          } catch (err) {
+            outcome = { id: entry.id, error: describeError(err) };
+          }
+          done.set(entry.id, outcome);
+          if (done.size > 200) done.delete(done.keys().next().value ?? "");
+        }
+        acks.push(outcome);
+      }
+    }
+  }
+
   private async onSend(payload: SendPayload): Promise<SendResult> {
     const tag = this.m().nodeReplyTag(payload.from.nodeName);
     const result: SendResult = { chunks: [], imageIds: [] };
@@ -567,6 +680,15 @@ export class NodeService {
 
   // Send to a remote user from this process (the daemon's own replies).
   relay(address: string, content: RelayContent): Promise<SendResult> {
-    return relaySend({ config: this.deps.config, registry: this.registry }, address, content);
+    return relaySend(
+      {
+        config: this.deps.config,
+        registry: this.registry,
+        spoolDir: this.spoolDir,
+        spoolWaitMs: this.deps.spoolWaitMs,
+      },
+      address,
+      content
+    );
   }
 }

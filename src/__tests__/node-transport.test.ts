@@ -33,6 +33,7 @@ async function serve(handlers: Partial<NodeHandlers>, secret = SECRET, selfId = 
       hello: handlers.hello ?? ((): { id: string; name: string; port: number } => ({ id: PEER, name: "peer", port: 1 })),
       message: handlers.message ?? (async (): Promise<void> => {}),
       send: handlers.send ?? (async () => ({ chunks: [], imageIds: [] })),
+      poll: handlers.poll ?? (async () => ({ entries: [] })),
     },
   });
   servers.push(server);

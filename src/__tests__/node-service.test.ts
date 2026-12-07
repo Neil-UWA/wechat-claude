@@ -46,7 +46,7 @@ afterEach(async () => {
 
 async function makeNode(
   name: string,
-  opts: { discovery?: boolean; secret?: string; start?: boolean; port?: number } = {}
+  opts: { discovery?: boolean; secret?: string; start?: boolean; port?: number; spoolWaitMs?: number } = {}
 ): Promise<TestNode> {
   const dir = fs.mkdtempSync(path.join(testHome, `${name}-`));
   const registry = new NodeRegistry(path.join(dir, "nodes.json"));
@@ -84,6 +84,8 @@ async function makeNode(
       return [`${name}-img-${node.images.length}`];
     },
     mediaDir: path.join(dir, "media"),
+    spoolDir: path.join(dir, "spool"),
+    spoolWaitMs: opts.spoolWaitMs,
     lang: () => "en",
     listenHost: "127.0.0.1",
     discoveryTargets: () => node.targets,
@@ -391,6 +393,45 @@ describe("3. controlling another node", () => {
     await waitFor(() => b.routed.length === 1);
     expect(b.routed[0]).toMatchObject({ id: "7504328304437665000", text: "/ls" });
     expect(lastSent(a)).not.toContain("Couldn't forward");
+  });
+
+  it("gets replies to an origin node that accepts no incoming connections", async () => {
+    const { a, b } = await controlled();
+    // b can no longer call a (a managed Mac refusing connections); a still
+    // calls b, and its poll collects what b could not send.
+    b.registry.upsert({ id: a.service.id, name: "alpha", host: "127.0.0.1", port: 1, source: "inbound" });
+    await a.service.handleIncoming(msg("/ls"));
+    await waitFor(() => b.routed.length === 1);
+    const to = b.routed[0]?.fromUserId ?? "";
+
+    const text = await b.service.relay(to, { text: "3 sessions" });
+    expect(lastSent(a)).toBe("[beta] 3 sessions");
+    expect(text.chunks).toEqual([{ text: "[beta] 3 sessions", messageId: `alpha-msg-${a.sent.length}` }]);
+
+    const chart = path.join(b.dir, "chart.png");
+    fs.writeFileSync(chart, "CHART");
+    const image = await b.service.relay(to, { imagePath: chart });
+    expect(image.imageIds).toEqual(["alpha-img-1"]);
+    expect(a.images[0]?.bytes.toString()).toBe("CHART");
+    // Each reply was sent once, and nothing is left waiting.
+    expect(a.sent.filter((s) => s.text === "[beta] 3 sessions")).toHaveLength(1);
+    expect(fs.readdirSync(path.join(b.dir, "spool", a.service.id))).toEqual([]);
+    // Its polls keep it online in b's list.
+    expect(b.registry.get(a.service.id)?.lastSeen).toBeGreaterThan(Date.now() - 5_000);
+  });
+
+  it("fails a reply that the origin never collects, and withdraws it", async () => {
+    const a = await makeNode("alpha");
+    const b = await makeNode("beta", { spoolWaitMs: 300 });
+    await a.service.handleIncoming(msg(`/node add 127.0.0.1:${b.service.port}`));
+    await a.service.handleIncoming(msg("/node 1"));
+    await a.service.handleIncoming(msg("hi"));
+    await waitFor(() => b.routed.length === 1);
+    await a.service.stop(); // no server, no poll
+    await expect(b.service.relay(b.routed[0]?.fromUserId ?? "", { text: "late" })).rejects.toThrow(
+      /did not collect the reply/
+    );
+    expect(fs.readdirSync(path.join(b.dir, "spool", a.service.id))).toEqual([]);
   });
 
   it("keeps /node commands on the origin node", async () => {

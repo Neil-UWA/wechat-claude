@@ -184,6 +184,10 @@ wechat-claude daemon restart
   other node has to be able to call this one back: behind NAT, set
   `wechat-claude node advertise <public address>` (and forward the port), or use
   a VPN address such as Tailscale's.
+- **A machine that accepts no incoming connections** (a managed Mac, a strict
+  firewall) works as long as it can reach the other node: it keeps a long poll
+  open to every node it knows, and a node that cannot call it keeps its replies
+  until that poll collects them, then this machine sends them on its WeChat.
 - **Listening on one address only**: the TCP port listens on every interface by
   default (LAN discovery and adding by IP need other machines to reach it). If
   your nodes only talk over a VPN, `wechat-claude node bind <this machine's VPN
