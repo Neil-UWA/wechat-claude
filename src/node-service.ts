@@ -410,7 +410,8 @@ export class NodeService {
     }
     const payload: ForwardPayload = {
       origin: { nodeId: this.id, nodeName: this.name, userId: msg.fromUserId },
-      message: { id: msg.id, text: msg.text, timestamp: msg.timestamp, quote: msg.quote },
+      // WeChat sends message ids as JSON numbers, whatever types.ts says.
+      message: { id: String(msg.id), text: msg.text, timestamp: msg.timestamp, quote: msg.quote },
       attachments,
     };
     const timeout = attachments.length > 0 ? 60_000 : 10_000;

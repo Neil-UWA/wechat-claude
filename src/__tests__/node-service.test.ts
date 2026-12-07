@@ -383,6 +383,16 @@ describe("3. controlling another node", () => {
     expect(b.registry.get(a.service.id)).toBeDefined();
   });
 
+  it("forwards a message whose id WeChat sent as a number", async () => {
+    const { a, b } = await controlled();
+    // The ilink API's message_id is a JSON number at runtime.
+    const numeric = msg("/ls", { id: 7504328304437665000 as unknown as string });
+    expect(await a.service.handleIncoming(numeric)).toBe(true);
+    await waitFor(() => b.routed.length === 1);
+    expect(b.routed[0]).toMatchObject({ id: "7504328304437665000", text: "/ls" });
+    expect(lastSent(a)).not.toContain("Couldn't forward");
+  });
+
   it("keeps /node commands on the origin node", async () => {
     const { a, b } = await controlled();
     await a.service.handleIncoming(msg("/node"));

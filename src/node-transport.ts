@@ -135,7 +135,7 @@ function parseForward(v: unknown): ForwardPayload | undefined {
     typeof o.nodeId !== "string" ||
     typeof o.nodeName !== "string" ||
     typeof o.userId !== "string" ||
-    typeof m.id !== "string" ||
+    (typeof m.id !== "string" && typeof m.id !== "number") ||
     typeof m.text !== "string" ||
     typeof m.timestamp !== "number"
   ) {
@@ -153,7 +153,7 @@ function parseForward(v: unknown): ForwardPayload | undefined {
   return {
     origin: { nodeId: o.nodeId, nodeName: o.nodeName, userId: o.userId },
     message: {
-      id: m.id,
+      id: String(m.id),
       text: m.text,
       timestamp: m.timestamp,
       quote: isObject(m.quote) && typeof m.quote.quotedText === "string" ? (m.quote as Quote) : undefined,
