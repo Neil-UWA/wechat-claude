@@ -65,6 +65,9 @@ import { CLAUDE_CONFIG_FILE, ensureBypassAccepted } from "./claude-config.js";
 import { wechatToolsAllowed } from "./claude-settings.js";
 import { type Lang, formatAgo, getLang, marker, t } from "./i18n.js";
 import { checkForUpdate } from "./version.js";
+import { readNodeConfig } from "./node-config.js";
+import { NodeRegistry } from "./node-registry.js";
+import { NodeService, isNodeCommand } from "./node-service.js";
 import { claudeRecordsForSessions } from "./claude-sessions.js";
 import {
   hasTmux,
@@ -116,25 +119,28 @@ function cleanOldMedia(): void {
 async function enrichImages(
   client: ILinkClient,
   pending: PendingMessage
-): Promise<void> {
+): Promise<string[]> {
   const items = pending.rawItems ?? [];
+  const saved: string[] = [];
   let index = 0;
   for (const item of items) {
     if (item.type !== 2) continue;
     index += 1;
     try {
       const outBase = path.join(MEDIA_DIR, `${pending.id}-${index}`);
-      const saved = await client.downloadMedia(item.image_item.media, outBase);
+      const file = await client.downloadMedia(item.image_item.media, outBase);
       const lang = getLang();
       pending.text = pending.text.replace(
         marker("image", lang),
-        `${marker("image", lang).replace(/\]$/, "")}: ${saved}]`
+        `${marker("image", lang).replace(/\]$/, "")}: ${file}]`
       );
-      log(`Image saved: ${saved}`);
+      saved.push(file);
+      log(`Image saved: ${file}`);
     } catch (err) {
       log(`Image download failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  return saved;
 }
 
 // Append the untouched message to raw.log when WECHAT_DEBUG_RAW=1, before
@@ -1240,6 +1246,56 @@ function startTypingWatcher(client: ILinkClient): void {
   }, 5000);
 }
 
+// ---------------------------------------------------------------------------
+// Multiple nodes (node-service.ts)
+// ---------------------------------------------------------------------------
+
+let nodeService: NodeService | undefined;
+// Why there is no node service, for /node to explain.
+let nodeUnavailable: "no-secret" | "short-secret" | "off" | "not-running" | undefined;
+
+async function startNodes(client: ILinkClient): Promise<void> {
+  const config = readNodeConfig();
+  if (!config.enabled) {
+    nodeUnavailable = config.disabledReason;
+    return;
+  }
+  const service = new NodeService({
+    config,
+    registry: new NodeRegistry(),
+    // A forwarded message is handled exactly like one from this WeChat; its
+    // sender's address sends every reply back to the node it came from.
+    routeLocal: (msg) => routeMessage(client, msg),
+    sendText: (userId, text) => client.sendText(userId, text),
+    sendImage: (userId, file, caption) => client.sendImage(userId, file, caption),
+    mediaDir: MEDIA_DIR,
+    log,
+  });
+  try {
+    await service.start();
+    nodeService = service;
+  } catch (err) {
+    nodeUnavailable = "not-running";
+    log(`Node service failed to start: ${err instanceof Error ? err.message : String(err)}`);
+    await service.stop().catch(() => {});
+  }
+}
+
+// True when the message was dealt with by the node layer: a /node command, or
+// forwarded to the node this user is controlling.
+async function handleByNodes(
+  client: ILinkClient,
+  msg: PendingMessage,
+  files: string[]
+): Promise<boolean> {
+  if (nodeService) return nodeService.handleIncoming(msg, files);
+  if (!isNodeCommand(msg.text)) return false;
+  client
+    .sendText(msg.fromUserId, t().nodeDisabled(nodeUnavailable ?? "no-secret"))
+    .catch((err) => log(`Reply failed: ${err}`));
+  return true;
+}
+
 async function main(): Promise<void> {
   ensureDirs();
 
@@ -1287,6 +1343,8 @@ async function main(): Promise<void> {
     pruneReplies(listSessions().map((s) => s.id));
     pruneAttachRequests();
   }, 30 * 60_000);
+
+  await startNodes(client);
 
   log(`Daemon started (pid ${process.pid}). Polling WeChat...`);
 
@@ -1338,9 +1396,10 @@ async function main(): Promise<void> {
             : undefined,
         };
 
-        await enrichImages(client, pending);
+        const files = await enrichImages(client, pending);
 
         log(`Message: ${pending.text.slice(0, 60)}`);
+        if (await handleByNodes(client, pending, files)) continue;
         routeMessage(client, pending);
       }
     } catch (err) {

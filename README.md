@@ -80,6 +80,7 @@ wechat-claude daemon           # 前台运行 / 交给你自己的进程管理�
 | `/stop <名字>` | 终止一个 `/run` 任务 session（名字以 `wc-` 开头） |
 | `/close <编号\|名字\|pid>` | 远程关闭一个 Claude session —— 终结它的 Claude 进程（以及 MCP server）并从列表移除。该 session 里未保存的工作会丢失。如果一个名字匹配到多个，会列出来而不是瞎猜；`/close <名字> all` 关闭全部匹配项，`/close idle` 清理所有闲置 2 小时以上且未被监控的 session。每次关闭的回复末尾都会附上剩余 session 概览 |
 | `/usage` | 查询 Claude 用量是否已达上限（session 集体不回复时用）。会跑一次极小的 headless 探测（默认用 Haiku，见下） |
+| `/node [编号\|local\|add\|rm]` | 多节点：列出 / 控制其他机器上的 wechat-claude（见[多节点](#多节点)） |
 | `/help` | 显示命令帮助 |
 | *（无前缀）* | 发给最近活跃的**监控中** session（没有的话退回到最近活跃的那个） |
 
@@ -132,6 +133,52 @@ Claude 账号一旦触达用量上限，**所有** session 会同时哑掉：模
 如果第一个词看起来像目录名但哪里都解析不到，这次运行会被取消并给出解释，而不是悄悄跑到
 别的目录里去。当任务文本恰好以一个像路径的词开头时，用 `/run . <任务>` 强制使用默认目录。
 
+## 多节点
+
+每台机器各登录一个微信、各跑一个 daemon，它们可以连成一组：在任意一台的微信里就能控制其他机器。
+
+**1. 开启**（每台机器都要，所有节点用同一个 secret）：
+
+```bash
+wechat-claude node init                 # 第一台：生成 secret 并开启
+wechat-claude node secret <同一个secret>  # 其他机器：加入
+wechat-claude node name 办公室Mac         # 可选：在 /node 里显示的名字
+wechat-claude daemon restart
+```
+
+**2. 发现**
+
+- **同一局域网**：自动发现。每个节点每 30 秒在 UDP 47322 端口广播一个签名的公告；
+  收到后还要回连对方的 TCP 端口（默认 47321）、拿到用 secret 签名的应答才会信任，
+  伪造或重放的公告不起作用。
+- **不同网络**：在微信里发 `/node add <IP或主机名>[:端口]`（或命令行
+  `wechat-claude node add <地址>`）。双方会互相登记。对方需要能连回本机：如果本机在
+  NAT 后面，用 `wechat-claude node advertise <公网地址>` 告诉对方回连地址（并做好端口映射），
+  或者走 Tailscale 之类的 VPN 地址。
+- **不接受外部连接的机器**（公司管控的 Mac、严格的防火墙）：只要它能连到对方即可。它会对每个已知节点
+  保持一个长轮询，对方连不上它时会把回复先存起来，由它取走后用自己的微信发出。
+- **只监听某个地址**：TCP 端口默认监听所有网卡（局域网发现和按 IP 添加都需要别的机器能连进来）。
+  如果节点之间只走 VPN，用 `wechat-claude node bind <本机 VPN 地址>`（如 Tailscale 的 100.x 地址）
+  只在该地址上监听，`node bind all` 恢复默认。
+
+**3. 控制**
+
+| 命令 | 说明 |
+|------|------|
+| `/node` | 列出节点：`0` 是本机，其余按加入顺序编号，显示在线状态和来源（局域网 / 手动 / 对方添加），👉 标出你当前控制的节点 |
+| `/node <编号\|名字>` | 控制该节点：之后你发的**所有消息和命令**（`/ls`、`/run`、`/use`、普通消息、图片……）都转发给它，由它像处理自己微信的消息一样处理 |
+| `/node local` | 回到本机（也可以 `/node 0`） |
+| `/node add <地址>` | 按地址手动添加节点 |
+| `/node rm <编号\|名字>` | 删除节点（两边都会删除，之后不会再被自动发现；要恢复用 `/node add`） |
+| `/node help` | 多节点帮助 |
+
+被控制的节点处理完后，回复（命令结果、Claude 的回答、`/run` 结束通知等）会经原节点
+通过**你正在用的这个微信**发回来，前面带上 `【节点名】`。`/node` 命令本身总在你直接对话的
+节点上执行，所以随时可以切回来。控制关系按微信用户分别记录，daemon 重启后仍然有效。
+
+转发到的节点上，消息的发送者是 `node~<源节点id>~<微信用户id>` 形式的地址；Claude session
+直接回复这个地址即可，`wechat_send_text` / `wechat_send_image` 会自动把它送回源节点。
+
 ## MCP 工具
 
 | 工具 | 说明 |
@@ -177,6 +224,7 @@ session 用 `SendMessage` 找它时要用的（见 `ListAgents`）。`wechat_sta
 ├── session.json          # ilink 机器人 token（持久化登录）
 ├── config.json           # 可选配置（例如 /run 用的 repoDirs）
 ├── bindings.json         # /use 绑定关系（微信用户 -> session）
+├── nodes.json            # 本节点 id、已知的其他节点、每个微信用户当前控制的节点
 ├── outbox.json           # 各 session 最近发出的回复（引用回复靠它定位 session，留 24 小时；写入走临时文件+rename，读的人不会读到写到一半的内容）
 ├── session-numbers.json  # 稳定 session 编号注册表
 ├── media/                # 下载的图片（保留 7 天）
@@ -217,6 +265,10 @@ wechat-claude daemon install     # 装成 launchd 服务（macOS）
 wechat-claude daemon uninstall   # 移除 launchd 服务
 wechat-claude daemon status      # 查看 daemon / 服务状态
 wechat-claude daemon log         # 跟踪 daemon 日志
+wechat-claude node               # 多节点：本节点状态和已知节点
+wechat-claude node init          # 生成共享 secret 并开启多节点（第一台机器）
+wechat-claude node secret <s>    # 用其他节点的 secret 加入
+wechat-claude node add <地址>     # 手动添加其他网络的节点（还有 name/port/discovery/advertise/bind/rm/on/off）
 wechat-claude remove-hook        # 移除 setup 加的 hook（改名、自动挂上；卸载前跑）
 ```
 
@@ -360,6 +412,11 @@ wechat-claude 会响应聊天消息、在你的机器上执行代码。完整威
   - `crossSessionInbound` 设为 `"accept"`（只在你没设过时）。转给另一个 session 的微信消息，
     若两个 session 权限模式不同，默认会被扣下等人工审核，而你人不在电脑旁。代价是：本机你
     自己的任何 Claude session 发来的消息都会直接送达，不再审核。不想要就删掉这一项。
+
+- 多节点：拿到共享 secret 的人可以向你的所有节点发命令（包括 `/run -y`），请像对待密码一样保管。
+  节点之间的每个请求和应答都用它做 HMAC 签名，带时间戳、防重放随机数和目标节点 id（发给 A 的请求
+  转发不到 B）；内容本身**不加密**，跨公网时请走 VPN（如 Tailscale）或其他加密通道，并可用
+  `wechat-claude node bind <VPN 地址>` 让节点只在 VPN 网卡上监听。一次转发的附件合计不超过 40 MB。不需要时用 `wechat-claude node off` 关闭。
 
 ## 故障排查
 

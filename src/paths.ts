@@ -36,6 +36,11 @@ export const USAGE_STATE_FILE = path.join(WECHAT_DIR, "usage-limit.json");
 // Last answer from the npm registry about the newest published version, so
 // /sessions can mention an available update without asking npm every time.
 export const UPDATE_CHECK_FILE = path.join(WECHAT_DIR, "update-check.json");
+// This node's id, the other wechat-claude nodes it knows, and which node each
+// WeChat user is currently controlling (see node-registry.ts).
+export const NODES_FILE = path.join(WECHAT_DIR, "nodes.json");
+// Replies waiting for a node that accepts no connections (node-spool.ts).
+export const NODE_SPOOL_DIR = path.join(WECHAT_DIR, "node-spool");
 
 // Create the tree owner-only (0700) — it holds the bot token, context tokens,
 // and downloaded media. chmod (not just mkdir mode) so directories created
